@@ -1,10 +1,10 @@
 # Runtime Framework Design
 
-版本：v1.0 | 日期：2026-12-13 | 关联文档：Runtime Framework Specification v0.9.3
+版本：v1.1 | 日期：2026-12-13 | 关联文档：Runtime Framework Specification v0.9.3
 
 > [!NOTE]
 > 本文档定义 Framework 的**实现方案**，可直接作为开发任务依据。需求编号（S01–S08、M01–M07、A01–A07）引用 Spec。
-> Log、Trace、Parameter 已有外部实现，本文档只定义**集成方式**（生命周期、配置映射、目录、时间基准、验收要求），不重新设计其内部。
+> Log、Trace、Parameter、Monitor 均作为独立外部基础库实现，本文档只定义**集成方式**（生命周期、配置映射、目录、时间基准、Runtime 元数据注入、验收要求），不设计其内部。
 > 文中“必须 / 禁止”为强制要求；未列出的行为不在 v1 范围内。
 
 ---
@@ -15,14 +15,14 @@
 | --- | --- |
 | 语言 | C++17 |
 | 编译器 | GCC ≥ 9（或同等 Clang） |
-| 平台 | Linux（内核 ≥ 4.9），依赖 `/proc`、`/sys`、`pthread`、`sched_*`、`flock` |
+| 平台 | Linux（内核 ≥ 4.9），依赖 `/proc`、`pthread`、`sched_*`、`flock` |
 | 构建 | CMake ≥ 3.16 |
 | YAML | yaml-cpp（公开 API 中直接暴露 `YAML::Node`） |
-| Log | 现有进程级日志实现（基于 g3log），集成见 §9.2 |
-| Trace | 现有进程级 Trace 实现，集成见 §9.3 |
-| Parameter | 现有参数库，集成见 §9.4 |
-| Monitor | 本项目新建，见 §10 |
-| 命名空间 | `rtf`（基础库分别为 `rtf::monitor` 等；外部库保留其原命名空间） |
+| Log | 外部进程级日志库（基于 g3log），集成见 §9.2 |
+| Trace | 外部进程级 Trace 库，集成见 §9.3 |
+| Parameter | 外部参数库，集成见 §9.4 |
+| Monitor | 外部独立 Monitor 库，集成见 §9.5 |
+| 命名空间 | `rtf`（外部基础库各自保留原命名空间） |
 
 ---
 
@@ -59,13 +59,13 @@
 | `rtf_log_integration` | Log 的 `InfraModule` 适配 | `rtf_core`、Log 外部库 | 内部 |
 | `rtf_trace_integration` | Trace 的 `InfraModule` 适配 | `rtf_core`、Trace 外部库 | 内部 |
 | `rtf_param_integration` | Parameter 的 `InfraModule` 适配 | `rtf_core`、Parameter 外部库 | 内部 |
-| `rtf_monitor` | Monitor 基础库及其 `InfraModule` | `rtf_core` | 公开 |
+| `rtf_monitor_integration` | Monitor 的 `InfraModule` 适配 | `rtf_core`、Monitor 外部库 | 内部 |
 | `rtf_runtime` | `Runtime`（生命周期编排、信号、看门狗）、`StandaloneInfra` | 以上全部 | 内部 + `StandaloneInfra` 公开 |
 | `rtf_runtime_main` | `main()`、CLI 解析 | `rtf_runtime` | 内部 |
 
 约束：
 - `rtf_core` 禁止依赖任何通信中间件（S06）。
-- Log/Trace/Parameter 外部库不得依赖 `rtf_core`（保持可独立使用）。
+- Log/Trace/Parameter/Monitor 外部库均不得依赖 `rtf_core`（保持可独立使用）。
 - 产品工程将所需 Node 库与 `rtf_runtime_main` 链接，生成可执行文件 `runtime`。
 
 ```mermaid
@@ -75,16 +75,17 @@ flowchart TD
     RT --> LOGI[rtf_log_integration]
     RT --> TRI[rtf_trace_integration]
     RT --> PRI[rtf_param_integration]
-    RT --> MON[rtf_monitor]
+    RT --> MONI[rtf_monitor_integration]
     LOGI --> CORE
     TRI --> CORE
     PRI --> CORE
-    MON --> CORE
+    MONI --> CORE
     CORE --> BASE[rtf_base]
     CORE --> LOG[Log 外部库]
     LOGI --> LOG
     TRI --> TR[Trace 外部库]
     PRI --> PR[Parameter 外部库]
+    MONI --> MON[Monitor 外部库]
     NODES[业务 Node 库] --> CORE
 ```
 
@@ -466,6 +467,8 @@ RTF_CONTEXT_STATE(RecordingState, "recording_state");  // 必须在全局命名�
 
 ### 9.1 InfraModule 挂载接口
 
+`InfraModule` 是 Runtime 与各外部基础库之间的生命周期适配层，只负责**初始化、配置/目录/时间源/元数据注入、初始化收尾及关闭刷盘**；运行期业务 Node 直接调用各外部库原生 API，不经过 `InfraModule`。
+
 ```cpp
 namespace rtf {
 class InfraModule : public ContextListener {
@@ -478,6 +481,24 @@ class InfraModule : public ContextListener {
 };
 }
 #define REGISTER_INFRA_MODULE(Type)   // 供 ext 注册，按 process.infra_modules 中的 Name 启用
+```
+
+```mermaid
+sequenceDiagram
+    participant RT as Runtime
+    participant LOG as LogModule
+    participant MOD as Trace / Param / Monitor / ext
+    participant NODE as Nodes
+
+    RT->>LOG: Init(ctx, yaml["log"])
+    RT->>MOD: 依次 Init(ctx, yaml[name])
+    RT->>NODE: 逐个 Init(ctx)
+    RT->>MOD: 依次 OnNodesInitialized()
+    RT->>NODE: 逐个 Run()
+    Note over NODE: 运行期直接调用外部库原生 API
+    RT->>NODE: 逆序 Stop() & 析构
+    RT->>MOD: 逆序 Shutdown()
+    RT->>LOG: Shutdown()
 ```
 
 - 内置模块固定顺序：`log` → `trace` → `parameter` → `monitor`；ext 模块随后按 `process.infra_modules` 顺序。关闭逆序（`log` 最后）。
@@ -548,7 +569,31 @@ parameter:
   persistent: true                    # false 时不加载 persistent 覆盖值
 ```
 
-### 9.5 外部库验收要求
+### 9.5 Monitor 集成
+
+| 项 | 规定 |
+| --- | --- |
+| 初始化时机 | 步骤 7，Log/Trace/Parameter 之后、Node 之前；关闭在所有 Node 析构之后、Parameter/Trace/Log 之前 |
+| 输出目录 | 默认本地 Sink 写入 `ctx.GetSessionSubdir("monitor")` |
+| 时间戳 | 使用 `rtf::NowNs()` 时钟源（§8） |
+| Runtime 元数据注入 | 为保持外部 Monitor 库不依赖 `rtf_core`，`MonitorModule::Init` 通过外部库提供的两个解耦扩展点接入进程内归因数据：<br>1. **线程元数据回调**：向外部库注入回调，内部调用 `ctx.GetThreadInfo()`，按 TID 返回 `owner`、逻辑线程名、期望/实际属性及状态（供 M03 线程归因）；<br>2. **Runtime Collector**：通过外部库的自定义 Collector 注册接口注册 `RuntimeCollector`，周期读取 `ctx.GetAllNodeInfo()` 与 `ctx.GetThreadInfo()`，在 Node 状态或线程异常状态变化时上报 `node.state` / `thread.anomaly` 事件 |
+| 动态状态联动 | `monitor.detail_on_recording: true` 时，`MonitorModule::OnContextChanged` 监听 `RecordingState`：变为 `kActive` 时调用外部库接口开启详细事件模式，变为 `kIdle` 时恢复配置初始值 |
+| 采集控制与 Sink 扩展 | 启动时按 `monitor` 配置段初始化外部库；运行期启停、切换详细模式及追加/替换/关闭 Sink 由业务或 `ext` 直接调用外部库原生接口 |
+| 内部线程 | 外部 Monitor 库的后台线程通过 `external_threads` 规则纳管（或自注册为 `shared/monitor`） |
+| Node 用法 | 直接使用外部 Monitor 库原生埋点与控制接口，Framework 不再封装 |
+
+配置（除 `enabled`、`detail_on_recording` 外，其余键由适配层映射/透传给外部 Monitor 库）：
+
+```yaml
+monitor:
+  enabled: true                # false 时模块不初始化外部库
+  period_ms: 1000
+  detail_on_recording: false
+  file: {max_file_size_mb: 64, max_files: 20}
+  collectors: {}               # 各采集域（M01–M07）启用与参数配置，由外部库解析
+```
+
+### 9.6 外部库验收要求
 
 集成负责人须逐项确认；不满足项由对应适配层补齐，补齐方式写入适配层代码注释与 MR 描述。
 
@@ -557,153 +602,13 @@ parameter:
 | Log | 可指定输出目录；支持文件大小轮转；五级等级且可运行期修改；多线程安全；可扩展格式化以写入 TID 与线程标签；可追加/移除 Sink；可显式刷盘关闭；可关闭对 `SIGINT/SIGTERM` 的处理；时间戳可使用 `CLOCK_REALTIME` | S07.2 |
 | Trace | 可指定输出目录；多线程安全；可枚举已注册信号及元信息；可按前缀启停采集；时间戳可使用 `CLOCK_REALTIME`；可追加/替换/关闭 Sink；可显式刷盘关闭 | S07.3 |
 | Parameter | 支持命名空间、`bool/int/double/string` 及数组、默认值与范围校验；支持“先加载覆盖值、后声明”；线程安全低开销读取；枚举参数及元信息；运行期修改带校验与回调；可保存到指定文件 | S07.5 |
+| Monitor | 可指定输出目录；支持文件轮转；多线程安全且热路径低开销；时间戳可使用 `CLOCK_REALTIME` 或注入时钟源；支持常驻聚合与按需详细模式及运行期启停；可追加/替换/关闭 Sink；可显式刷盘关闭；支持注入可选的线程元数据查询回调；支持注册自定义 `Collector`（用于 `RuntimeCollector` 及平台扩展如 GPU）；不依赖 `rtf_core` | S07.6 |
 
 ---
 
-## 10. Monitor 基础库（S07.6、M01–M07；原 T11）
+## 10. 线程管理（S05；原 T06）
 
-### 10.1 结构
-
-```mermaid
-flowchart LR
-    API["埋点 API（M02 计数 / M04 / M05 / M06）"] --> SH["每线程分片（原子聚合 + SPSC 事件环）"]
-    COL["内置 Collector（M01/M02/M03/M07/runtime）"] --> W
-    SH --> W["rtf.monitor 线程：周期采集、聚合、输出"]
-    CTX["ctx.GetAllNodeInfo / GetThreadInfo"] --> COL
-    W --> SK["Sink（默认文件 Sink，可扩展）"]
-```
-
-- 单个后台线程 `rtf.monitor`（受管线程，归属 `shared/monitor`），周期 `monitor.period_ms`（默认 1000）：依次运行已启用 Collector、汇总埋点分片、批量交给所有 Sink。
-- Sink 只在 `rtf.monitor` 线程中被调用，无需自身线程安全。
-
-### 10.2 数据模型与 Sink
-
-```cpp
-namespace rtf::monitor {
-struct Record {
-  enum class Kind { kMetric, kEvent } kind;
-  int64_t ts_ns;                                           // rtf::NowNs()
-  std::string name;
-  std::vector<std::pair<std::string, std::string>> labels;
-  std::vector<std::pair<std::string, double>> fields;
-};
-
-class Sink {
- public:
-  virtual ~Sink() = default;
-  virtual std::string_view Name() const = 0;
-  virtual void Write(const std::vector<Record>& batch) = 0;
-  virtual void Flush() {}
-};
-
-class Collector {                                          // 平台扩展（如 GPU）实现此接口
- public:
-  virtual ~Collector() = default;
-  virtual std::string_view Name() const = 0;
-  virtual Status Init(const YAML::Node& cfg) = 0;          // 不支持的平台返回错误，模块记 WARN 并禁用该 Collector
-  virtual void Collect(int64_t ts_ns, std::vector<Record>& out) = 0;
-};
-}
-```
-
-默认文件 Sink（名 `file`）：写入 `ctx.GetSessionSubdir("monitor")/monitor-NNNN.jsonl`，每行一个 Record：
-
-```json
-{"ts":1765596600000000000,"kind":"metric","name":"thread.cpu","labels":{"tid":"1021","owner":"control","thread":"worker"},"fields":{"cpu_pct":12.5,"nvcsw_ps":100,"nivcsw_ps":2}}
-```
-
-单文件上限 `monitor.file.max_file_size_mb`（默认 64），最多 `monitor.file.max_files`（默认 20），超出删除最旧文件。
-
-### 10.3 控制接口
-
-```cpp
-namespace rtf::monitor {
-Status SetEnabled(std::string_view collector, bool on);   // 运行期启停 Collector
-Status SetDetail(std::string_view collector, bool on);    // 切换详细事件模式（execution/realtime/pipeline）
-void AddSink(std::unique_ptr<Sink> sink);                 // 同名替换
-void RemoveSink(std::string_view name);
-void AddCollector(std::unique_ptr<Collector> c);          // 须在 monitor 模块 Init 之前调用
-std::vector<std::string> ListCollectors();
-}
-```
-
-- 所有控制接口线程安全，在下一个采集周期生效。
-- `monitor.detail_on_recording: true` 时，模块监听 `RecordingState`：变为 `kActive` 时对 execution/realtime/pipeline 开启详细模式，变为 `kIdle` 时恢复配置值。
-
-### 10.4 埋点 API
-
-```cpp
-namespace rtf::monitor {
-// M04 执行耗时
-TimerId RegisterTimer(std::string name, bool measure_cpu = false);
-class ScopedTimer { public: explicit ScopedTimer(TimerId id); ~ScopedTimer(); };
-
-// M05 周期任务
-CycleId RegisterCycle(std::string name, int64_t period_ns, int64_t deadline_ns);
-void CycleBegin(CycleId id);
-void CycleEnd(CycleId id);
-
-// M02 应用层消息频率 / 通用计数
-CounterId RegisterCounter(std::string name);
-void Add(CounterId id, uint64_t n = 1);
-
-// M06 数据链路
-void PipelineMark(std::string_view pipeline, std::string_view stage, uint64_t correlation_id);
-}
-```
-
-- `Register*`：同名重复注册返回同一 Id；线程安全；建议在 `Init` 中调用。总数上限 `monitor.max_metrics`（默认 1024），超出返回无效 Id，对无效 Id 的埋点调用为空操作并记一次 WARN。
-- 热路径实现：每线程一个分片（首次使用时注册到全局列表），分片内按 Id 存放原子聚合量（count/sum/min/max）；`rtf.monitor` 线程以 `exchange` 读取并清零。详细事件写入每线程 SPSC 环（容量 4096），满则丢弃并累计 `monitor.dropped`。
-- 开销目标：常驻模式单次 `ScopedTimer`（不测 CPU）≤ 100 ns，`Add` ≤ 20 ns，在目标平台验证。
-- `CycleBegin/CycleEnd` 必须在同一线程成对调用。周期 = 相邻两次 `CycleBegin` 间隔；抖动 = |周期 − `period_ns`|；执行时间 = `CycleEnd − CycleBegin`；执行时间 > `deadline_ns` 计一次 Deadline Miss。
-- `PipelineMark`：stage 顺序由配置 `monitor.collectors.pipeline.pipelines.<pipeline>` 给出；同一 `correlation_id` 的相邻 stage 时间差计入该阶段耗时，首末 stage 时间差计入端到端耗时；超过 `timeout_ms` 未完成的链路丢弃并计入 `incomplete`。仅关联本进程内的 Mark；跨进程关联由 ext 离线完成。
-
-### 10.5 内置 Collector 与指标
-
-| Collector | 采集域 | 数据源 | Record（kind） | 主要字段 / labels |
-| --- | --- | --- | --- | --- |
-| `resource` | M01 | `/proc/self/stat`、`/proc/self/status`、`/proc/self/io`、`/proc/stat`、`/proc/meminfo`、`/proc/diskstats` | `process.cpu`、`process.mem`、`process.io`、`system.cpu`、`system.mem`、`system.disk`（metric） | `user_pct`、`sys_pct`；`rss_bytes`、`vms_bytes`；`read_bps`、`write_bps`；`usage_pct`(label `cpu`=all/N)；`total_bytes`、`available_bytes`；`read_bps`、`write_bps`、`busy_pct`(label `dev`) |
-| `interface` | M02 | `/sys/class/net/<if>/statistics/*`（以太网及 SocketCAN） | `net.if`（metric） | `rx_bps`、`tx_bps`、`rx_pps`、`tx_pps`、`rx_errors`、`tx_errors`、`rx_dropped`、`tx_dropped`（label `if`）；接口列表 `interfaces`，空 = 全部非 `lo` |
-| `counter` | M02 | 埋点 `Add` | `counter`（metric） | `count`、`rate_ps`（label `name`） |
-| `thread` | M03 | `ctx.GetThreadInfo()` + `/proc/self/task/<tid>/stat`、`status` | `thread.cpu`（metric） | `cpu_pct`、`priority`、`nice`、`nvcsw_ps`、`nivcsw_ps`（labels `tid`、`owner`、`thread`、`policy`、`cpus`、`status`） |
-| `execution` | M04 | 埋点 | `exec`（metric）；详细模式 `exec.call`（event） | `count`、`avg_ns`、`min_ns`、`max_ns`、`cpu_avg_ns`（label `name`） |
-| `realtime` | M05 | 埋点 | `cycle`（metric）；详细模式 `cycle.tick`（event） | `count`、`period_avg_ns`、`period_min_ns`、`period_max_ns`、`jitter_max_ns`、`exec_avg_ns`、`exec_max_ns`、`deadline_miss` |
-| `pipeline` | M06 | 埋点 | `pipeline.stage`、`pipeline.e2e`（metric）；详细模式 `pipeline.mark`（event） | `count`、`avg_ns`、`max_ns`、`incomplete`（labels `pipeline`、`stage`） |
-| `sched` | M07（累计） | `/proc/self/task/<tid>/schedstat` | `thread.sched`（metric） | `run_ns_ps`、`wait_ns_ps`、`timeslices_ps`；文件不存在时禁用并记一次 WARN |
-| `runtime` | 归因 | `ctx.GetAllNodeInfo()`、`ctx.GetThreadInfo()` | `node.state`、`thread.anomaly`（event，仅在变化时） | `state`；`status`（unregistered/drift/config_failed） |
-
-v1 不实现：GPU（平台相关，通过 `Collector` 接口由平台适配任务提供）、UART 统计（由驱动以 `counter` 埋点提供）、逐次抢占/阻塞/迁移事件（依赖内核追踪，由外部工具完成）。
-
-配置：
-
-```yaml
-monitor:
-  period_ms: 1000
-  max_metrics: 1024
-  detail_on_recording: false
-  file: {max_file_size_mb: 64, max_files: 20}
-  collectors:
-    resource:  {enabled: true, disks: []}       # disks 空 = 全部非 loop/ram 设备
-    interface: {enabled: true, interfaces: []}
-    counter:   {enabled: true}
-    thread:    {enabled: true}
-    sched:     {enabled: true}
-    execution: {enabled: true, detail: false}
-    realtime:  {enabled: true, detail: false}
-    pipeline:
-      enabled: true
-      detail: false
-      timeout_ms: 1000
-      pipelines:
-        lidar: [driver, perception, fusion, planning]
-    runtime:   {enabled: true}
-```
-
----
-
-## 11. 线程管理（S05；原 T06）
-
-### 11.1 数据结构
+### 10.1 数据结构
 
 ```cpp
 namespace rtf {
@@ -749,7 +654,7 @@ class ThreadRegistration {  // RAII：析构时将该线程标记为 kExited
 }
 ```
 
-### 11.2 CreateThread
+### 10.2 CreateThread
 
 1. 校验 `name`：`[a-z0-9_]{1,32}`，在该 Node 内唯一，否则返回错误。
 2. 查找配置 `nodes[<node>].threads.<name>`：
@@ -760,7 +665,7 @@ class ThreadRegistration {  // RAII：析构时将该线程标记为 kExited
 5. 成功：调用方收到 `ThreadHandle` 后 `fn(stop_token)` 开始执行。`fn` 返回或抛异常后线程登记为 `kExited`；抛异常按 §5.2 处理。
 6. 所有权：线程归属创建它的 Node 视图；Node 关闭序列中由 Runtime `RequestStop` 并 join（§5.3）。`fn` 必须周期性检查 `StopToken` 或响应 Node 自身的停止机制。
 
-### 11.3 已有线程
+### 10.3 已有线程
 
 **自注册**：`ctx.RegisterCurrentThread(name, owner)`
 
@@ -780,7 +685,7 @@ class ThreadRegistration {  // RAII：析构时将该线程标记为 kExited
 
 **快照**：`GetThreadInfo()` 返回线程表拷贝，`actual` 为最近一次扫描值。
 
-### 11.4 Framework 内部线程
+### 10.4 Framework 内部线程
 
 | 线程 | 归属 | 说明 |
 | --- | --- | --- |
@@ -789,15 +694,14 @@ class ThreadRegistration {  // RAII：析构时将该线程标记为 kExited
 | `rtf.notify` | `shared/runtime` | 通知派发 |
 | `rtf.thread_scan` | `shared/runtime` | 线程扫描 |
 | `rtf.watchdog` | `shared/runtime` | 生命周期超时监控 |
-| `rtf.monitor` | `shared/monitor` | Monitor 采集输出 |
 
-其调度属性通过 `process.framework_threads.<线程名去掉 rtf. 前缀>` 配置，规则同 Node 线程。外部库（Log/Trace/Parameter/中间件）的内部线程通过 `external_threads` 规则纳管，集成负责人须在默认配置模板中为 Log/Trace/Parameter 的内部线程补齐规则。
+其调度属性通过 `process.framework_threads.<线程名去掉 rtf. 前缀>` 配置，规则同 Node 线程。外部库（Log/Trace/Parameter/Monitor/中间件）的内部线程通过 `external_threads` 规则纳管，集成负责人须在默认配置模板中为四项外部基础库的内部线程补齐规则。
 
 ---
 
-## 12. 部署配置与 CLI（原 T14）
+## 11. 部署配置与 CLI（原 T14）
 
-### 12.1 配置完整定义
+### 11.1 配置完整定义
 
 ```yaml
 runtime:
@@ -825,7 +729,7 @@ process:
 log: {...}        # §9.2
 trace: {...}      # §9.3
 parameter: {...}  # §9.4
-monitor: {...}    # §10.5
+monitor: {...}    # §9.5
 ```
 
 校验规则（任一失败：退出码 2，stderr 列出全部错误及所在 YAML 路径）：
@@ -835,7 +739,7 @@ monitor: {...}    # §10.5
 - `external_threads[].match` 必须为合法正则；`owner` 必须形如 `shared/<[a-z0-9_]+>`；不允许 `stack_size`。
 - 配置中的相对路径均相对**部署配置文件所在目录**解析。
 
-### 12.2 CLI
+### 11.2 CLI
 
 ```bash
 runtime --config <file> [--mode dev|strict] [--log-level DEBUG|INFO|WARN|ERROR|FATAL] [--runtime-dir <dir>]
@@ -849,7 +753,7 @@ runtime --version                    # 打印 build_version
 
 ---
 
-## 13. 独立运行（S08）
+## 12. 独立运行（S08）
 
 ```cpp
 int main() {
@@ -871,40 +775,40 @@ int main() {
 
 ---
 
-## 14. 开发任务拆分
+## 13. 开发任务拆分
 
 | WP | 内容 | 章节 | 依赖 | 验收要点 |
 | --- | --- | --- | --- | --- |
 | WP1 | `rtf_base`、CMake 脚手架、`rtf_add_node_library`/`rtf_add_runtime` | §3.1、§4.1、§5.1、§8 | — | Node 库静态注册不被链接器丢弃；`SetTimeSource` 只能调用一次 |
-| WP2 | 配置模型、校验、CLI | §12 | WP1 | 每条校验规则有正反用例；错误信息含 YAML 路径 |
+| WP2 | 配置模型、校验、CLI | §11 | WP1 | 每条校验规则有正反用例；错误信息含 YAML 路径 |
 | WP3 | `NodeFactory`、`REGISTER_NODE`、冲突检测 | §5.1 | WP1 | 重复注册拒绝启动并列出类型名；`--list-nodes` 正确 |
 | WP4 | `SessionManager` | §6 | WP1、WP2 | 同秒重启去重；`seq` 排序轮转；活动/未知目录/`persistent` 不删；kill -9 后下次启动标记 `abnormal`；同名进程二次启动退出码 3 |
-| WP5 | `ThreadManager` | §11 | WP1 | 属性应用成功/失败路径；严格模式缺配置失败；规则匹配；未注册线程与漂移检测（含连续两次扫描规则）；栈大小生效 |
+| WP5 | `ThreadManager` | §10 | WP1 | 属性应用成功/失败路径；严格模式缺配置失败；规则匹配；未注册线程与漂移检测（含连续两次扫描规则）；栈大小生效 |
 | WP6 | `ProcessContext`/`RuntimeContext`、动态状态、通知派发 | §4.3、§7 | WP4、WP5 | `Set` 不阻塞；合并通知；责任方校验；注销等待在途回调；回调中 `Set`/注销不死锁；TSan 无告警 |
 | WP7 | `Runtime`、生命周期、信号、看门狗、退出码、`rtf_runtime_main` | §5 | WP2–WP6 | §5.3 每一步失败路径的退出码；逆序关闭；超时 `_exit(6)`；二次信号；启动中途收到信号 |
-| WP8 | Log 集成 | §9.1、§9.2、§9.5 | WP6 | 启动/退出阶段日志不丢；标签与 TID 正确；运行期改等级立即生效；文件轮转 |
-| WP9 | Trace 集成 | §9.3、§9.5 | WP6 | 输出位于 `trace/`；include/exclude 生效；时间戳与 Log 同源 |
-| WP10 | Parameter 集成 | §9.4、§9.5 | WP6 | 三级优先级；非法覆盖值导致 `Init` 失败；未使用覆盖值 WARN；快照文件内容正确；保存原子 |
-| WP11 | Monitor 基础库 | §10 | WP6 | 各 Collector 输出字段齐全；埋点开销达标（目标平台基准测试）；环满丢弃计数；`detail_on_recording` 联动；文件轮转 |
-| WP12 | `StandaloneInfra`、示例 Node、端到端集成测试 | §13 | WP7–WP11 | 独立运行与托管运行同一 Node 行为一致；示例配置在 dev/strict 模式均可运行 |
+| WP8 | Log 集成 | §9.1、§9.2、§9.6 | WP6 | 启动/退出阶段日志不丢；标签与 TID 正确；运行期改等级立即生效；文件轮转 |
+| WP9 | Trace 集成 | §9.3、§9.6 | WP6 | 输出位于 `trace/`；include/exclude 生效；时间戳与 Log 同源 |
+| WP10 | Parameter 集成 | §9.4、§9.6 | WP6 | 三级优先级；非法覆盖值导致 `Init` 失败；未使用覆盖值 WARN；快照文件内容正确；保存原子 |
+| WP11 | Monitor 集成 | §9.5、§9.6 | WP6 | 输出位于 `monitor/`；时间戳同源；线程元数据归因与 `node.state`/`thread.anomaly` 上报正常；`detail_on_recording` 联动；刷盘关闭正常 |
+| WP12 | `StandaloneInfra`、示例 Node、端到端集成测试 | §12 | WP7–WP11 | 独立运行与托管运行同一 Node 行为一致；示例配置在 dev/strict 模式均可运行 |
 
 ---
 
-## 15. 范围外与后续事项
+## 14. 范围外与后续事项
 
 | 编号 | 事项 | 归属 |
 | --- | --- | --- |
 | T07 | ROS Context、Executor 等中间件共享资源管理 | ext |
+| T11 | Monitor 基础库内部设计与实现（M01–M07 采集器、埋点热路径、GPU 扩展等） | 外部 Monitor 基础库专项设计 |
 | T12 | 安全关键状态切换及故障隔离 | 范围外（业务协调与安全门禁） |
 | T15 | Trace/Monitor/通信数据接入 Record 的录制后端与策略 | ext；Core 已提供 `record/` 目录、`RecordingState` 约定与统一时间基准 |
 | — | 仿真时间实现 | ext（通过 `SetTimeSource` 注入） |
-| — | GPU Collector | 平台适配任务（实现 `monitor::Collector`） |
 | — | Node 依赖声明与并行启动 | v2 |
 | — | 对外控制/查询服务（LoggerNode、MonitorNode、ParameterNode、RecorderNode） | ext |
 
 ---
 
-## 16. 设计决策记录
+## 15. 设计决策记录
 
 本节记录 Spec 未规定、由本设计确定的事项。状态为“待确认”的决策在评审通过后改为“已确认”；变更任一决策须同步修改对应章节。
 
@@ -912,8 +816,8 @@ int main() {
 | --- | --- | --- | --- | --- | --- |
 | D01 | 语言标准 C++17，构建 CMake ≥ 3.16，平台仅 Linux | 车载工具链普遍支持；线程/调度/`/proc` 依赖 Linux | C++20（工具链覆盖不足） | §1 | 待确认 |
 | D02 | YAML 解析使用 yaml-cpp，公开 API 直接暴露 `YAML::Node` | Node 配置子树结构任意，自定义抽象收益低 | 自定义配置树类型（增加封装成本） | §1、§4.3 | 待确认 |
-| D03 | Log/Trace/Parameter 由 Node 直接使用外部库原生接口，Framework 只做 `InfraModule` 适配 | 只集成不重写；避免二次封装 | Framework 统一门面接口（工作量大、易与外部库演进脱节） | §9 | 待确认 |
-| D04 | `rtf_core` 直接依赖 Log 外部库；外部库不依赖 `rtf_core` | Core 自身需要日志；保持外部库可独立使用 | Core 内置独立日志（重复实现） | §3.1 | 待确认 |
+| D03 | Log/Trace/Parameter/Monitor 均作为独立外部库，由 Node 直接调用原生接口，Framework 只做 `InfraModule` 适配 | 四项基础设施集成方式统一、可脱离 Runtime 独立演进，避免二次封装 | Framework 内建 Monitor 或封装统一门面接口 | §3.1、§9 | 待确认 |
+| D04 | `rtf_core` 直接依赖 Log 外部库；四项外部库均不依赖 `rtf_core` | Core 自身需要日志；保持全部基础库可独立使用 | Core 内置独立日志（重复实现） | §3.1 | 待确认 |
 | D05 | Node 库以 `OBJECT` 库链接，产品工程链接生成 `runtime` 可执行文件；v1 不支持动态加载插件 | 静态注册可靠、统一版本发布 | `dlopen` 插件（ABI 与版本管理复杂） | §5.1 | 待确认 |
 | D06 | `Run()` 为非阻塞，业务循环由 Node 通过 `CreateThread` 承载 | Runtime 可顺序启动全部 Node 并统一监控 | `Run()` 阻塞、Runtime 为每个 Node 开线程 | §5.2 | 待确认 |
 | D07 | 启动按配置列表顺序逐个 `Init` 再逐个 `Run`，关闭逆序；v1 不支持依赖声明 | 行为确定、易排查 | 依赖图拓扑排序 / 并行启动（列入 v2） | §5.3 | 待确认 |
@@ -935,9 +839,7 @@ int main() {
 | D23 | 统一时间戳使用 `CLOCK_REALTIME`；时间源可在启动前替换一次，仿真时间由 ext 实现 | 跨进程可对齐；为仿真保留注入点 | `CLOCK_MONOTONIC`（跨进程/跨机器不可对齐） | §8 | 待确认 |
 | D24 | 日志 Node 标签通过线程局部变量由 Framework 自动设置 | Node 零改动即可区分归属 | 每条日志手动带标签 | §9.2 | 待确认 |
 | D25 | 参数命名空间固定为 `<node_name>.`；运行期变更回调在修改方线程同步执行；仅显式调用时持久化 | 同类型多实例不冲突；语义确定 | 自动持久化；回调异步派发 | §9.4 | 待确认 |
-| D26 | Monitor 使用单个后台线程完成采集、聚合与输出；默认 Sink 为 JSONL 文件 | 开销可控、格式通用易分析 | 二进制格式（需配套工具） | §10.1、§10.2 | 待确认 |
-| D27 | Monitor 埋点热路径采用每线程分片原子聚合 + SPSC 事件环，环满即丢弃并计数 | 埋点不加锁、不阻塞业务线程 | 全局锁队列 | §10.4 | 待确认 |
-| D28 | Monitor v1 不实现 GPU 采集、UART 统计及逐次抢占/阻塞/迁移事件 | 平台相关或依赖内核追踪权限；分别由平台适配、驱动埋点、外部工具承担 | v1 内全部实现 | §10.5 | 待确认 |
-| D29 | `CreateThread` 在新线程内先应用调度属性再执行业务函数，失败则不执行并返回错误 | 满足“业务代码执行前生效、失败终止启动” | 创建后由外部线程设置（存在竞态窗口） | §11.2 | 待确认 |
-| D30 | 未登记线程须在连续两次扫描中出现才判定；漂移只检测显式配置字段，且不自动纠正 | 避免与自注册竞争造成误报；纠正策略属于集成决策 | 自动纠正属性 | §11.3 | 待确认 |
-| D31 | 配置中未定义的键直接报错（`config` 子树除外）；相对路径相对部署配置文件目录解析 | 尽早暴露拼写错误；路径与工作目录无关 | 忽略未知键；相对工作目录 | §12.1 | 待确认 |
+| D26 | Monitor 通过线程元数据回调 + 自定义 `RuntimeCollector` 接入 Runtime 归因信息，`RecordingState` 联动由 `MonitorModule` 桥接 | 外部 Monitor 库零依赖 `rtf_core`，同时支持独立运行与进程内归因 | Monitor 内部直接依赖 `RuntimeContext` | §9.5 | 待确认 |
+| D27 | `CreateThread` 在新线程内先应用调度属性再执行业务函数，失败则不执行并返回错误 | 满足“业务代码执行前生效、失败终止启动” | 创建后由外部线程设置（存在竞态窗口） | §10.2 | 待确认 |
+| D28 | 未登记线程须在连续两次扫描中出现才判定；漂移只检测显式配置字段，且不自动纠正 | 避免与自注册竞争造成误报；纠正策略属于集成决策 | 自动纠正属性 | §10.3 | 待确认 |
+| D29 | 配置中未定义的键直接报错（`config` 子树除外）；相对路径相对部署配置文件目录解析 | 尽早暴露拼写错误；路径与工作目录无关 | 忽略未知键；相对工作目录 | §11.1 | 待确认 |
