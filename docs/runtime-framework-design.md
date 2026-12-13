@@ -54,8 +54,7 @@
 
 | 模块（CMake target） | 内容 | 依赖 | 可见性 |
 | --- | --- | --- | --- |
-| `rtf_base` | `Result`/`Status`、时钟（§8）、线程标签（§9.2）、UUID | 无 | 公开 |
-| `rtf_core` | `Node`、`RuntimeContext`、`ProcessContext`、动态状态、通知派发、`ThreadManager`、`SessionManager`、`NodeFactory`、`InfraModule` 接口、配置模型 | `rtf_base`、Log 外部库、yaml-cpp | 公开头文件 + 内部实现 |
+| `rtf_core` | 基础组件（`Result`/`Status`、时钟 §8、线程标签 §9.2、UUID）、`Node`、`RuntimeContext`、`ProcessContext`、动态状态、通知派发、`ThreadManager`、`SessionManager`、`NodeFactory`、`InfraModule` 接口、配置模型 | Log 外部库、yaml-cpp | 公开头文件 + 内部实现 |
 | `rtf_log_integration` | Log 的 `InfraModule` 适配 | `rtf_core`、Log 外部库 | 内部 |
 | `rtf_trace_integration` | Trace 的 `InfraModule` 适配 | `rtf_core`、Trace 外部库 | 内部 |
 | `rtf_param_integration` | Parameter 的 `InfraModule` 适配 | `rtf_core`、Parameter 外部库 | 内部 |
@@ -80,7 +79,6 @@ flowchart TD
     TRI --> CORE
     PRI --> CORE
     MONI --> CORE
-    CORE --> BASE[rtf_base]
     CORE --> LOG[Log 外部库]
     LOGI --> LOG
     TRI --> TR[Trace 外部库]
@@ -106,7 +104,7 @@ flowchart TD
 
 ## 4. 公开 API
 
-### 4.1 基础类型（`rtf_base`）
+### 4.1 基础类型
 
 ```cpp
 namespace rtf {
@@ -513,7 +511,7 @@ sequenceDiagram
 | 输出目录 | `ctx.GetSessionSubdir("log")` |
 | 时间戳 | 使用 `rtf::NowNs()` 时钟源（§8） |
 | 每条记录字段 | 时间戳、等级、TID、标签、消息 |
-| 标签 | `rtf_base` 提供线程局部标签 `rtf::SetThreadTag(std::string_view)` / `rtf::GetThreadTag()`。Framework 在以下场景设置为 Node 名：调用 Node 的 `Init/Run/Stop/OnContextChanged` 期间；`CreateThread` 线程全程；`RegisterCurrentThread` 之后。Framework 内部线程标签为 `runtime`。适配层通过外部库的格式化/Sink 扩展点将标签写入每条日志。Node 也可直接使用外部库原生接口显式附带标签 |
+| 标签 | `rtf_core` 提供线程局部标签 `rtf::SetThreadTag(std::string_view)` / `rtf::GetThreadTag()`。Framework 在以下场景设置为 Node 名：调用 Node 的 `Init/Run/Stop/OnContextChanged` 期间；`CreateThread` 线程全程；`RegisterCurrentThread` 之后。Framework 内部线程标签为 `runtime`。适配层通过外部库的格式化/Sink 扩展点将标签写入每条日志。Node 也可直接使用外部库原生接口显式附带标签 |
 | 等级 | 五级 `DEBUG/INFO/WARN/ERROR/FATAL`，进程全局。初始值 = CLI `--log-level` > 配置 `log.level` > `INFO`。运行期由外部库接口查询/修改，立即生效 |
 | Sink | 文件 Sink 默认开启，单文件上限 `log.file.max_file_size_mb`（默认 100），最多 `log.file.max_files`（默认 20）个；终端 Sink 由 `log.console`（默认 `false`）控制；ext 通过外部库接口追加/替换/关闭 Sink |
 | 信号 | 外部库禁止处理 `SIGINT`/`SIGTERM`/`SIGHUP`；崩溃信号由外部库处理（§5.4） |
@@ -779,7 +777,7 @@ int main() {
 
 | WP | 内容 | 章节 | 依赖 | 验收要点 |
 | --- | --- | --- | --- | --- |
-| WP1 | `rtf_base`、CMake 脚手架、`rtf_add_node_library`/`rtf_add_runtime` | §3.1、§4.1、§5.1、§8 | — | Node 库静态注册不被链接器丢弃；`SetTimeSource` 只能调用一次 |
+| WP1 | CMake 脚手架、`rtf_core` 基础组件（`Status`/`Result`/时钟/线程标签/UUID）、`rtf_add_node_library`/`rtf_add_runtime` | §3.1、§4.1、§5.1、§8 | — | Node 库静态注册不被链接器丢弃；`SetTimeSource` 只能调用一次 |
 | WP2 | 配置模型、校验、CLI | §11 | WP1 | 每条校验规则有正反用例；错误信息含 YAML 路径 |
 | WP3 | `NodeFactory`、`REGISTER_NODE`、冲突检测 | §5.1 | WP1 | 重复注册拒绝启动并列出类型名；`--list-nodes` 正确 |
 | WP4 | `SessionManager` | §6 | WP1、WP2 | 同秒重启去重；`seq` 排序轮转；活动/未知目录/`persistent` 不删；kill -9 后下次启动标记 `abnormal`；同名进程二次启动退出码 3 |
