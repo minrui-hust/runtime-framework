@@ -84,15 +84,28 @@ public:
 - Factory 根据配置创建 Node 实例，支持同类型多实例。
 - Runtime 只管理当前单个进程，不负责拉起或管理其他进程。
 - 每个进程对应一份独立的配置文件；Runtime 启动时读取配置并实例化当前进程内的 Node。通过调整各进程配置即可改变 Node 的部署与组合关系。
+- `nodes` 以实例名为键。可选的 `config` 指向业务配置文件，相对路径以部署文件所在目录为基准。各 Node 自行决定文件格式、读取和校验方式及配置是否必需。
 
-```yaml
-process:
-  name: ad_core
-  nodes:
-    - {type: PerceptionNode, name: perception}
-    - {type: FusionNode, name: fusion}
-    - {type: PlanningNode, name: planning}
-    - {type: ControlNode, name: control}
+```json
+{
+  "name": "ad_core",
+  "nodes": {
+    "perception": {
+      "type": "PerceptionNode",
+      "config": "./config/perception.yaml"
+    },
+    "fusion": {
+      "type": "FusionNode"
+    },
+    "planning": {
+      "type": "PlanningNode"
+    },
+    "control": {
+      "type": "ControlNode",
+      "config": "./config/control.json"
+    }
+  }
+}
 ```
 
 ### S03 Lifecycle Management
@@ -114,7 +127,7 @@ process:
 | 属性类别 | 基础内容（第一版） | 扩展方式与约束 |
 | --- | --- | --- |
 | 进程公共静态属性 | `Runtime ID`、`Session ID`、`Process Name`、运行目录、`Build Version`（进程构建版本，用于溯源） | 统一归入只读进程信息结构体（或只读 key-value 元数据）按需增补字段；不为单个新字段膨胀 Context 接口，初始化后只读 |
-| Node 实例静态属性 | `Node Name`、`Node Type`、初始化配置 | 业务自定义静态配置统一放在 YAML 对应 Node 的配置子树下，由 Node 在 `Init` 阶段自行解析，不侵入 Core 结构 |
+| Node 实例静态属性 | `Node Name`、`Node Type`、初始化配置 | 业务自定义静态配置统一放在 JSON 对应 Node 的配置子树下，由 Node 在 `Init` 阶段自行解析，不侵入 Core 结构 |
 | 进程公共动态属性 | 不在 Core 中硬编码具体业务状态（示例：工作模式、录制状态、调试状态） | 统一通过 `Get<T>()` / `Set<T>()` 按类型扩展，每种类型约定单一责任 Node；仅用于少量进程级共享运行状态，不替代常规通信消息或参数系统 |
 
 #### S04.2 Session 管理
@@ -123,7 +136,7 @@ process:
 - Session 目录采用**日期时间命名**（如 `20261213_113000/`；同秒重启去重及未校时场景处理见 Design T13）。
 - 各进程独立创建、管理和轮转自己的 Session 目录；同进程 Node 共享本次 Session 的目录。
 - 启动时保存运行配置快照，并将 `current` 软链接指向当前 Session。
-- 按部署配置中的 `max_sessions`（未配置时采用框架默认值）保留最近的会话，优先清理最旧的已结束会话；活动会话及 `persistent` 不清理。
+- 按部署配置中的 `session.max_sessions`（未配置时采用框架默认值）保留最近的会话，优先清理最旧的已结束会话；活动会话及 `persistent` 不清理。
 - Node 与基础库通过 Context 获取实际 Session 路径及各子目录（子目录可按需创建，避免生成空目录）；独立运行时通过默认 Context 获得运行目录。
 
 目录结构：
@@ -193,17 +206,25 @@ public:
 
 线程配置挂在部署配置的对应 Node 实例下（数值仅为示例）：
 
-```yaml
-process:
-  name: ad_core
-  nodes:
-    - type: ControlNode
-      name: control
-      threads:
-        worker:
-          policy: SCHED_FIFO
-          priority: 90
-          cpus: [4]
+```json
+{
+  "name": "ad_core",
+  "nodes": {
+    "control": {
+      "type": "ControlNode",
+      "threads": {
+        "worker": {
+          "policy": "SCHED_FIFO",
+          "priority": 90,
+          "cpus": [
+            4
+          ]
+        }
+      },
+      "config": "./config/control.json"
+    }
+  }
+}
 ```
 
 #### S05.2 配置优先级与运行模式
@@ -226,14 +247,23 @@ process:
 
 外部线程规则配置示例：
 
-```yaml
-process:
-  name: ad_core
-  external_threads:
-    - match: "dds.*"
-      owner: "shared/dds"
-      policy: SCHED_OTHER
-      cpus: [0, 1]
+```json
+{
+  "name": "ad_core",
+  "thread": {
+    "external": [
+      {
+        "match": "dds.*",
+        "owner": "shared/dds",
+        "policy": "SCHED_OTHER",
+        "cpus": [
+          0,
+          1
+        ]
+      }
+    ]
+  }
+}
 ```
 
 线程信息快照示意：
@@ -350,33 +380,45 @@ int main() {
 
 | 角色 | 使用方式 |
 | --- | --- |
-| Runtime Operator | CLI 与 YAML 配置：Node 组合、运行目录、会话保留数量及线程属性配置 |
+| Runtime Operator | CLI 与 JSON 配置：Node 组合、运行目录、会话保留数量及线程属性配置 |
 | Node Developer | C++ API：实现、注册及独立运行 Node，访问 Context 和线程管理能力 |
 
 ### Runtime Operator：CLI 与配置
 
-```yaml
-runtime:
-  directory: /data/runtime
-  max_sessions: 5
-process:
-  name: ad_core
-  nodes:
-    - type: PerceptionNode
-      name: perception
-    - type: FusionNode
-      name: fusion
-    - type: ControlNode
-      name: control
-      threads:
-        worker:
-          policy: SCHED_FIFO
-          priority: 90
-          cpus: [4]
+```json
+{
+  "session": {
+    "directory": "/data/runtime",
+    "max_sessions": 5
+  },
+  "name": "ad_core",
+  "nodes": {
+    "perception": {
+      "type": "PerceptionNode",
+      "config": "./config/perception.yaml"
+    },
+    "fusion": {
+      "type": "FusionNode"
+    },
+    "control": {
+      "type": "ControlNode",
+      "threads": {
+        "worker": {
+          "policy": "SCHED_FIFO",
+          "priority": 90,
+          "cpus": [
+            4
+          ]
+        }
+      },
+      "config": "./config/control.json"
+    }
+  }
+}
 ```
 
 ```bash
-./runtime --config ad_core.yaml
+dflow ad_core.json
 ```
 
 ### Node Developer：C++ API
