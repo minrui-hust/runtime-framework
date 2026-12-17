@@ -4,19 +4,41 @@
 
 ## 1. 职责与运行约定
 
-Logger 负责在业务启动前配置进程级日志库，维护统一的输出目录、等级和线程标签，退出时刷盘。步骤编号见 [Runtime · 启动与运行流程](runtime.md#2-启动与运行流程)。
+Logger 只负责进程级 Log 库的初始化和关闭。Runtime 按值持有 Logger，构造时注入同一个 Context 的只读引用。
 
-| 项 | 规定 |
-| --- | --- |
-| 初始化时机 | Runtime 步骤 5，早于所有 Node 及其他基础库组件；关闭为步骤 16，晚于所有 Node 完成清理（S07.2 生命周期） |
-| 输出目录 | `ctx.getProcessInfo().log_dir` |
-| 每条记录字段 | 时间戳、等级、TID、标签、消息 |
-| 标签 | `dflow` 提供线程局部标签 `dflow::SetThreadTag(std::string_view)` / `dflow::GetThreadTag()`。Framework 在以下场景设置为 Node 名：调用 Node 的 `init/start/stop/join/fini` 期间；`CreateThread` 线程全程；`RegisterCurrentThread` 之后。Framework 内部线程标签为 `runtime`。适配层通过外部库的格式化/Sink 扩展点将标签写入每条日志。Node 也可直接使用外部库原生接口显式附带标签 |
-| 等级 | 五级 `DEBUG/INFO/WARN/ERROR/FATAL`，进程全局。初始等级由 `log.level` 指定，默认 `INFO`。运行期由外部库接口查询/修改，立即生效 |
-| Sink | 文件 Sink 默认开启，单文件上限 `log.file.max_file_size_mb`（默认 100），最多 `log.file.max_files`（默认 20）个；终端 Sink 由 `log.console`（默认 `false`）控制；ext 通过外部库接口追加/替换/关闭 Sink |
-| 信号 | 外部库禁止处理 `SIGINT`/`SIGTERM`/`SIGHUP`；崩溃信号由外部库处理（[Runtime · 关闭请求与退出码](runtime.md#5-关闭请求与退出码)） |
-| Node 用法 | 直接使用外部库原生宏/接口，Framework 不再封装 |
+```cpp
+namespace dflow {
+class Logger {
+ public:
+  explicit Logger(const Context& ctx) : ctx_(ctx) {}
+
+  bool init(const Config& cfg);
+  void fini() noexcept;
+
+ private:
+  const Context& ctx_;
+};
+}  // namespace dflow
+```
+
+- `init`（[Runtime 步骤 5](runtime.md#2-启动与运行流程)）：从 `ctx_.getProcessInfo().log_dir` 读取输出目录，按 `cfg.log` 配置初始等级和默认 Sink，初始化 Log 库。失败时清理已申请的资源并返回 `false`，Runtime 向 stderr 报错并返回退出码 `4`。
+- `fini`（步骤 16）：所有 Node 清理完成、Runtime 内部线程停止后，刷盘并关闭 Log 库。
+
+调用方直接使用 Log 库原生宏和接口写日志、按需附带模块或 Node 标签、查询或修改全局等级。上层 Node 直接通过 Log 库追加、替换或关闭 Sink。Logger 不维护线程标签，也不封装这些操作。
+
+### 启动配置（草案）
+
+| 配置项 | 默认值 | 含义 |
+| --- | --- | --- |
+| `log.level` | `INFO` | 进程初始日志等级 |
+| `log.max_file_size_mb` | `100` | 单个日志文件大小上限（MB），达到上限后新建文件继续写入 |
+| `log.console` | `false` | 是否启用终端 Sink |
+
+文件 Sink 默认开启。当前 Session 内不限制日志文件数量，不删除或覆盖旧文件。历史日志由 SessionManager 在轮转时随所属 Session 一并清理。
 
 ## 2. 外部库验收要求
 
-可指定输出目录；支持文件大小轮转；五级等级且可运行期修改；多线程安全；可扩展格式化以写入 TID 与线程标签；可追加/移除 Sink；可显式刷盘关闭；可关闭对 `SIGINT/SIGTERM` 的处理。来源为 S07.2。
+- 进程内共享，支持多线程并发写入。每条日志自动包含时间戳、等级和 TID，支持调用方附带标签。
+- 支持 `DEBUG/INFO/WARN/ERROR/FATAL` 五级，运行期修改全局等级立即生效。
+- 支持指定输出目录、按大小分文件、显式刷盘和关闭。支持追加、替换或关闭 Sink。
+- Log 库处理崩溃信号，`SIGINT`、`SIGTERM`、`SIGHUP` 由 [Runtime](runtime.md#5-关闭请求与退出码) 处理。

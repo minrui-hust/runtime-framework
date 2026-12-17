@@ -86,7 +86,9 @@ dflow --version                   # 查看构建版本
 
 `libraries` 中的共享库路径和 `nodes.<实例名>.config` 均可使用绝对路径或相对路径。相对路径以部署 JSON 所在目录为基准。每个 Node 自行决定配置文件格式、读取和校验方式，以及是否允许省略 `config`。
 
-组件配置暂时只约定入口和外层类型。下例中的 `{}` 表示占位，实际部署时可省略这些可选字段。[组件设计](#3-组件设计索引)中的线程、参数、日志、采集和监控配置项均为设计草案，字段和默认值待对应组件评审后再纳入 Schema。
+线程配置统一放在 `thread` 下。`framework` 配置框架线程，`nodes` 配置业务线程，`external` 配置外部线程规则。Schema 校验结构和名称格式，启动和 `--check` 还须校验 `thread.nodes` 的每个键均存在于顶层 `nodes`，遇到未知实例时报出配置路径并返回 2。
+
+下例中的 `{}` 表示占位，实际部署时可省略这些可选字段。[组件设计](#3-组件设计索引)中的线程调度属性、参数、日志、采集和监控配置项均为设计草案，字段和默认值待对应组件评审后再纳入 Schema。
 
 #### 1.3.2 配置示例
 
@@ -101,20 +103,32 @@ dflow --version                   # 查看构建版本
   "nodes": {
     "perception": {
       "type": "PerceptionNode",
-      "config": "./config/perception.yaml",
-      "threads": {}
+      "config": "./config/perception.yaml"
     },
     "control": {
       "type": "ControlNode",
-      "config": "./config/control.json",
-      "threads": {}
+      "config": "./config/control.json"
     }
   },
   "session": {
     "directory": "./runtime",
     "max_sessions": 10
   },
-  "thread": {},
+  "thread": {
+    "framework": {},
+    "nodes": {
+      "control": {
+        "worker": {
+          "policy": "SCHED_FIFO",
+          "priority": 90,
+          "cpus": [
+            4
+          ]
+        }
+      }
+    },
+    "external": []
+  },
   "parameter": {},
   "log": {},
   "trace": {},
@@ -133,7 +147,7 @@ dflow 在 `dflow` 命名空间提供进程级运行管理。Runtime 通过统一
 | `Node` | 业务实现基类 | 公开 |
 | `Runtime` | 持有各组件和 Node，编排生命周期，更新 Node 状态并协调退出 | 服务接口公开，编排内部使用 |
 | `Context` | 集中保存进程信息（含 Session）、Node 信息及共享动态状态，同步调用指定键的监听器 | 通过 Runtime 访问 |
-| `ThreadManager` | 线程创建、调度属性应用、注册、扫描、漂移检测 | 通过 Runtime 访问 |
+| `ThreadManager` | 线程创建、调度属性应用、外部线程扫描、快照查询 | 通过 Runtime 访问 |
 | `SessionManager` | Session 创建、锁、快照、软链接、轮转 | 内部 |
 | `Logger` | 配置外部日志库、输出目录和标签，退出时刷盘 | 内部 |
 | `Tracer` | 配置外部 Trace 库、信号筛选与输出，退出时停止采集 | 内部 |
@@ -215,7 +229,7 @@ flowchart TD
 | [Node](design/node.md) | [职责与接口](design/node.md#1-职责与接口)、[生命周期与状态机](design/node.md#2-生命周期与状态机)、[注册与实例化](design/node.md#3-注册与实例化) |
 | [Context](design/context.md) | [职责、接口与关键成员](design/context.md#1-职责接口与关键成员)、[静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[动态状态类型](design/context.md#3-动态状态类型)、[状态读写](design/context.md#4-状态读写)、[变化通知](design/context.md#5-变化通知) |
 | [SessionManager](design/session-manager.md) | [职责与目录布局](design/session-manager.md#1-职责与目录布局)、[创建流程](design/session-manager.md#2-创建流程)、[轮转](design/session-manager.md#3-轮转)、[独立运行](design/session-manager.md#4-独立运行) |
-| [ThreadManager](design/thread-manager.md) | [职责与数据结构](design/thread-manager.md#1-职责与数据结构)、[CreateThread](design/thread-manager.md#2-createthread)、[已有线程](design/thread-manager.md#3-已有线程)、[Framework 内部线程](design/thread-manager.md#4-framework-内部线程) |
+| [ThreadManager](design/thread-manager.md) | [职责与数据结构](design/thread-manager.md#1-职责与数据结构)、[createThread](design/thread-manager.md#2-createthread)、[已有线程](design/thread-manager.md#3-已有线程) |
 | [ParameterManager](design/parameter-manager.md) | [职责与运行约定](design/parameter-manager.md#1-职责与运行约定)、[外部库验收要求](design/parameter-manager.md#2-外部库验收要求) |
 | [Logger](design/logger.md) | [职责与运行约定](design/logger.md#1-职责与运行约定)、[外部库验收要求](design/logger.md#2-外部库验收要求) |
 | [Tracer](design/tracer.md) | [职责与运行约定](design/tracer.md#1-职责与运行约定)、[外部库验收要求](design/tracer.md#2-外部库验收要求) |
@@ -281,8 +295,8 @@ flowchart TD
 | D24 | 日志 Node 标签通过线程局部变量由 Framework 自动设置 | Node 零改动即可区分归属 | 每条日志手动带标签 | [Logger](design/logger.md) | 待确认 |
 | D25 | 参数命名空间固定为 `<node_name>.`；运行期变更回调在修改方线程同步执行；仅显式调用时持久化 | 同类型多实例不冲突；语义确定 | 自动持久化；回调异步派发 | [ParameterManager](design/parameter-manager.md) | 待确认 |
 | D26 | Monitor 通过线程元数据回调 + 自定义 `RuntimeCollector` 接入 Runtime 归因信息，录制状态联动由 `Monitor` 桥接 | 外部 Monitor 库零依赖 `dflow`，同时支持独立运行与进程内归因 | 外部监控库直接依赖 `dflow::Runtime` | [Monitor](design/monitor.md) | 待确认 |
-| D27 | `CreateThread` 在新线程内先应用调度属性再执行业务函数，失败则不执行并返回错误 | 满足“业务代码执行前生效、失败终止启动” | 创建后由外部线程设置（存在竞态窗口） | [ThreadManager · CreateThread](design/thread-manager.md#2-createthread) | 待确认 |
-| D28 | 未登记线程须在连续两次扫描中出现才判定；漂移只检测显式配置字段，且不自动纠正 | 避免与自注册竞争造成误报；纠正策略属于集成决策 | 自动纠正属性 | [ThreadManager · 已有线程](design/thread-manager.md#3-已有线程) | 待确认 |
+| D27 | `createThread` 在新线程内先应用调度属性再执行业务函数，成功返回由 Node 持有的 `std::thread`，失败跳过业务函数并抛异常 | 满足“业务代码执行前生效、失败终止启动” | 创建后由外部线程设置（存在竞态窗口） | [ThreadManager · createThread](design/thread-manager.md#2-createthread) | 已确认 |
+| D28 | ThreadManager 提供线程快照，Monitor 或上层 Node 按需检测异常 | 调度配置与告警策略分离 | ThreadManager 内置漂移检测和告警 | [ThreadManager · 线程快照](design/thread-manager.md#32-线程快照)、[Monitor](design/monitor.md) | 已确认 |
 | D29 | 按部署 Schema 检查未知键，仅校验业务配置路径的类型和非空约束，保留组件占位字段；相对路径相对部署配置文件目录解析 | 尽早暴露拼写错误；路径与工作目录无关 | 忽略未知键；相对工作目录 | [CFG（JSON 配置）](#13-cfgjson-配置) | 待确认 |
 | D30 | dflow 内采用 Component → Node → FlowNode | 通用 Node 无需数据流 | NodeBase → Node | [拆分 Node 与 FlowNode](#41-拆分-node-与-flownode) | 已确认 |
 | D31 | `Node::init(Runtime&)` 默认保存 Runtime，重写时由派生类先调用直接基类 | 保留工厂构造签名，确保业务初始化前可访问运行环境 | 构造函数注入或单独绑定 | [Node · 职责与接口](design/node.md#1-职责与接口)、[Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[独立运行](#112-独立运行)、[拆分 Node 与 FlowNode](#41-拆分-node-与-flownode) | 已确认 |
@@ -311,7 +325,6 @@ flowchart TD
 
 - 日志标签、参数生效及监控接入（D24、D25、D26）
 
-- 线程调度与漂移检测（D27、D28）
 
 ### B.2 范围外与后续事项
 

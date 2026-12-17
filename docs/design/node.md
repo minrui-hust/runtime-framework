@@ -51,9 +51,9 @@ enum class NodeState { kCreated, kInitializing, kInitialized, kStarting, kRunnin
 | 调用 | 成功返回时的保证 |
 | --- | --- |
 | `init(Runtime&)` | 资源和配置就绪，尚未启动业务线程 |
-| `start()` | 已启动业务，非阻塞返回。创建线程失败须向上传递 |
+| `start()` | 已启动业务，非阻塞返回。将每个返回的 `std::thread` 存入成员，创建异常向上传递 |
 | `stop()` | 已发出停止请求并唤醒等待者，不等待其他 Node 或线程退出 |
-| `join()` | Node 已等待自身工作线程退出，后续不再执行业务回调 |
+| `join()` | Node 已回收所有成功创建的工作线程，包括部分启动失败时已持有的线程，后续不再执行业务回调 |
 | `fini()` | 释放初始化资源 |
 
 ## 3. 注册与实例化

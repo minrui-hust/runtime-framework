@@ -31,6 +31,7 @@ class Context {
   bool unlisten(ListenerId id);
 
  private:
+  friend class SessionManager;  // 启动时填写会话字段
   ProcessInfo process_info_;
   std::map<std::string, NodeInfo> node_infos_;
   // 动态状态和监听器的存储结构暂不规定。

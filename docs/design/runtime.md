@@ -68,10 +68,10 @@ class Runtime {
 | --- | --- | --- |
 | 1 | 启动入口解析 CLI，读取部署 JSON，省略进程名时使用配置文件名去掉扩展名，解析相对路径并保留原始配置供快照使用 | stderr，2 |
 | 2 | 组合部署按 [JSON Schema](../runtime-framework-design.md#131-json-schema) 校验部署 JSON，再按 [Node · 注册与实例化](node.md#3-注册与实例化) 加载业务库，再检查注册冲突、Node 类型及实例名。创建线程前屏蔽 `SIGINT`、`SIGTERM`、`SIGHUP` | stderr，2 |
-| 3 | SessionManager 按模式获取进程锁，创建 Session、写快照、更新 `current`、轮转并将 Session ID 和目录写入 `ProcessInfo`（[SessionManager](session-manager.md)） | stderr，3 |
-| 4 | Runtime 补齐 `ProcessInfo` 的进程字段并将其设为只读，初始化动态状态并准备 ThreadManager | stderr，3 |
+| 3 | 调用 [SessionManager](session-manager.md) 的 `init(config_)`，获取进程锁、创建会话并将会话信息写入 Context | stderr，3 |
+| 4 | Runtime 补齐 `ProcessInfo` 的进程字段并将其设为只读，初始化动态状态，调用 `thread_manager_.init(config_)` | stderr，3 |
 | 5 | 初始化 Logger | stderr，4 |
-| 6 | 启动 Runtime 内部线程：信号线程、线程扫描线程、看门狗 | 4 |
+| 6 | 启动信号线程和看门狗，启用线程表定期刷新 | 4 |
 | 7 | 依次初始化 Tracer、ParameterManager、Monitor | 4，回滚已初始化组件 |
 | 8 | 组合部署逐个调用 `Node::Create`；独立运行直接使用传入的 Node。将全部实例的 `NodeInfo` 登记到 Context | 2，进入步骤 13 |
 | 9 | 逐个调用 `init(Runtime&)` | 1，进入步骤 13 |
@@ -80,17 +80,17 @@ class Runtime {
 | 12 | 等待关闭请求（信号或 `requestShutdown`） | — |
 | 13 | 按阶段记录分轮执行 stop、join、fini，仅销毁 Runtime 自建的 Node | — |
 | 14 | 逆序关闭 Monitor、ParameterManager、Tracer | — |
-| 15 | 停止 Runtime 内部线程 | — |
+| 15 | 停止线程表刷新并等待在途刷新完成，停止并等待信号线程和看门狗退出 | — |
 | 16 | 关闭 Logger（刷盘） | — |
-| 17 | 释放 Session 锁和已获取的进程锁，恢复调用线程原有信号掩码 | — |
+| 17 | 调用 `thread_manager_.fini()` 清理线程管理资源，再调用 `session_manager_.fini()` 释放进程锁，恢复调用线程原有信号掩码 | — |
 
 ## 3. 关闭顺序
 
 步骤 13 由 Runtime 统一驱动。各轮按创建顺序的逆序遍历，**全部 stop 完成后才开始任何 join**。
 
 1. 禁止新建业务线程。Context 停止接受新监听和新回调，等待在途回调结束。
-2. 对进入过 `start()` 的 Node 置 `kStopping`，请求其受管线程停止并调用 `stop()`。
-3. 对同一批 Node 调用 `join()`，ThreadManager 兜底等待尚未回收的受管线程，完成后置 `kJoined`。
+2. 对进入过 `start()` 的 Node 置 `kStopping`，调用其 `stop()`，由 Node 通知工作线程退出并唤醒等待者。
+3. 对同一批 Node 调用 `join()`，由各 Node 回收自己持有的线程，完成后置 `kJoined`。
 4. 对全部初始化成功的 Node 调用 `fini()`。正常结束置 `kStopped`，失败保留错误记录。组合部署最后逆序析构自建实例，独立运行仅解除对外部实例的借用。
 
 ## 4. 失败回滚与超时
@@ -107,15 +107,15 @@ class Runtime {
 | --- | --- |
 | 构造失败 | 逆序析构已构造实例，不调用业务生命周期接口 |
 | `init(Runtime&)` 返回 false 或抛异常 | 标记 `kInitFailed`，失败实例自行回滚部分资源，已成功实例仅调用 `fini()` |
-| `start()` 返回 false 或抛异常 | 标记错误，失败实例可能已启动部分线程，连同已启动实例一起 stop、join。未启动但初始化成功的实例也要 fini |
+| `start()` 返回 false 或抛异常 | 包括 `createThread()` 抛出的异常。记录错误，以退出码 `5` 进入步骤 13。失败实例与已启动实例一同执行 stop、join，回收已成功创建的线程。全部初始化成功的实例执行 fini |
 | 回调或线程函数抛异常 | 在调用边界捕获，记录实例及阶段，请求关闭（退出码 5） |
 | 清理阶段返回 false 或抛异常 | 记录错误并继续其他实例的清理。无法确认线程已退出时禁止释放其依赖对象，按致命故障退出 |
 
-看门狗分别监控每次 init、start（默认 10000、1000 ms）。建议每个 Node 的 stop、join（含兜底等待）、fini 共用累计 5000 ms 预算，不计其他实例的耗时。超时记 FATAL、刷日志并 `_exit(6)`。
+看门狗分别监控每次 init、start（默认 10000、1000 ms）。建议每个 Node 的 stop、join、fini 共用累计 5000 ms 预算，不计其他实例的耗时。超时记 FATAL、刷日志并 `_exit(6)`。
 
 ## 5. 关闭请求与退出码
 
-Node 可调用 `requestShutdown()` 请求正常退出，默认退出码为 0，原因字符串为空。该调用立即返回，与退出信号遵循相同的[关闭顺序](#3-关闭顺序)。Node 通过 `stop()` 接收停止通知，受管线程可通过 `StopToken` 感知停止请求。
+Node 可调用 `requestShutdown()` 请求正常退出，默认退出码为 0，原因字符串为空。该调用立即返回，与退出信号遵循相同的[关闭顺序](#3-关闭顺序)。
 
 - 关闭来源：`SIGINT`/`SIGTERM`/`SIGHUP`（由信号线程 `sigwait` 接收）、`Runtime::requestShutdown`、致命异常。
 - 首个关闭请求的退出码生效，后续请求只记日志。
@@ -138,5 +138,5 @@ Node 可调用 `requestShutdown()` 请求正常退出，默认退出码为 0，�
 
 ## 6. 异常退出与恢复
 
-- 进程异常退出后，内核释放进程锁和 Session 锁。再次启动无需删除锁文件。
+- 进程异常退出后，内核释放进程锁。再次启动无需删除锁文件。
 - Framework 不做跨进程清理；共享内存等外部资源由持有它的 Node 在 `init(Runtime&)` 中自行处理残留。

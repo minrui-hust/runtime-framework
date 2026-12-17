@@ -4,22 +4,25 @@
 
 ## 1. 职责与数据结构
 
-Node 通过 `Runtime::threads()` 使用线程服务。ThreadManager 按 Node 实例和线程逻辑名称匹配调度配置，维护线程归属及期望属性和实际属性的快照。
+Node 通过 `Runtime::threads()` 使用线程服务。按 [Spec S05](../runtime-framework-spec.md#s05-thread-management)，线程来源决定配置查找方式。
+
+| 线程来源 | 归属与配置 |
+| --- | --- |
+| Node 主动创建 | 按 Node 实例名和线程逻辑名精确查找 `thread.nodes[node_name][thread_name]` |
+| 外部线程自动发现 | `refresh()` 按 OS 线程名匹配 `thread.external`，首条命中规则决定归属和调度属性 |
 
 ```cpp
 namespace dflow {
 enum class SchedPolicy { kOther, kBatch, kIdle, kFifo, kRr };
 
-struct SchedAttr {                         // 未设置的字段 = 不配置，使用继承值
+struct SchedAttr {                         // 只记录显式配置的调度属性
   std::optional<SchedPolicy> policy;
   std::optional<int> priority;             // 仅 FIFO/RR，1–99
   std::optional<int> nice;                 // 仅 OTHER/BATCH，-20–19
   std::optional<std::vector<int>> cpus;    // 必须是在线 CPU
-  std::optional<size_t> stack_size;        // 字节，≥ PTHREAD_STACK_MIN，仅 CreateThread
 };
 
-enum class ThreadSource { kManaged, kSelfRegistered, kRuleMatched, kUnregistered };
-enum class ThreadStatus { kRunning, kExited, kDrift, kConfigFailed, kUnregistered };
+enum class ThreadSource { kManaged, kRuleMatched, kUnregistered };
 
 struct ThreadInfo {
   pid_t tid;
@@ -29,65 +32,85 @@ struct ThreadInfo {
   ThreadSource source;
   SchedAttr desired;        // 仅显式配置的字段
   SchedAttr actual;         // 最近一次扫描读取的 OS 实际值（policy/priority/nice/cpus）
-  ThreadStatus status;
+  int config_error = 0;     // 调度属性配置错误码，0 表示无错误
   int64_t start_ns;
-  int64_t exit_ns;          // 未退出为 0
+  int64_t exit_ns = 0;          // 未退出为 0
 };
 
-class StopToken { public: bool stop_requested() const; };
-
-class ThreadHandle {        // 可移动；析构不 join（线程归 ThreadManager 所有）
+class ThreadManager {
  public:
-  pid_t Tid() const;
-  void RequestStop();
-  void Join();              // 幂等；禁止在本线程内调用
-};
+  using ThreadFunction = std::function<void()>;
 
-class ThreadRegistration {  // RAII：析构时将该线程标记为 kExited
- public:
-  ~ThreadRegistration();
+  explicit ThreadManager(const Context& ctx) : ctx_(ctx) {}
+  std::thread createThread(const std::string& node_name,
+                           const std::string& thread_name,
+                           ThreadFunction fn);
+  std::vector<ThreadInfo> getThreadInfo() const;
+
+ private:
+  friend class Runtime;
+  bool init(const Config& cfg);
+  void refresh();
+  void fini() noexcept;
+
+  const Context& ctx_;
 };
-}
+}  // namespace dflow
 ```
 
-## 2. CreateThread
+### 1.1 生命周期
 
-1. 校验 `name`：`[a-z0-9_]{1,32}`，在该 Node 内唯一，否则返回错误。
-2. 查找配置 `nodes[<node>].threads.<name>`：
-   - 存在：使用其属性。
-   - 不存在：开发模式使用 Framework 默认（不设置任何调度属性，即继承进程的 `SCHED_OTHER`、nice、亲和性，系统默认栈）；严格模式返回错误。
-3. 以 `pthread_attr` 设置栈大小后创建线程。新线程内依次：取 TID → 设置 OS 线程名（`name` 截断至 15 字节）→ 设置线程标签 → 应用调度属性（`sched_setscheduler`、`setpriority`、`sched_setaffinity`，针对本 TID）→ 登记到线程表 → 通过 promise 回报结果。
-4. 任一属性应用失败：线程不执行 `fn` 并退出，登记状态 `kConfigFailed`，`CreateThread` 返回错误（含 errno 描述）（S05.2 失败处理）。
-5. 成功：调用方收到 `ThreadHandle` 后 `fn(stop_token)` 开始执行。`fn` 返回或抛异常后线程登记为 `kExited`；抛异常按 [Runtime · 失败回滚与超时](runtime.md#4-失败回滚与超时) 处理。
-6. 所有权：线程归属创建它的 Node；Node 负责停止和等待，Runtime 广播停止请求并兜底回收（[Runtime · 关闭顺序](runtime.md#3-关闭顺序)）。`fn` 必须周期性检查 `StopToken` 或响应 Node 自身的停止机制。
+构造时只绑定 Context。由 [Runtime](runtime.md#2-启动与运行流程) 统一调用 `init` 和 `fini`，Node 通过 `threads()` 使用线程服务。
+
+- 步骤 4：`init(config_)` 从 `cfg.thread` 加载框架线程、业务线程配置和外部线程匹配规则，初始化线程表并登记主线程。失败时自行回滚并返回 `false`。
+- ThreadManager 不创建扫描线程。Runtime 可通过友元权限调用私有接口 `refresh()`，业务 Node 不能直接调用。扫描驱动方和周期待定。
+- 步骤 17：`fini()` 清理线程表和配置资源。业务线程已在步骤 13 回收。启动失败时，仅对已成功初始化的 ThreadManager 调用 `fini()`。
+
+## 2. createThread
+
+成功时返回可 `join()` 的 `std::thread`，所有权交给 Node。失败时在调用线程抛出异常，不返回空线程。ThreadManager 只保留线程信息。
+
+```cpp
+// worker_ 是 Node 的 std::thread 成员
+worker_ = runtime_->threads().createThread(name(), "worker", fn);
+```
+
+1. 调用方传入自身实例名。通过 `ctx_.getNodeInfo(node_name)` 校验实例。线程逻辑名须匹配 `[a-z0-9_]{1,32}`，同一实例内唯一。将两个名称复制到线程记录，不保留参数引用。
+2. 按 `thread.nodes[node_name][thread_name]` 查找配置。未匹配时，严格模式抛异常，开发模式按普通 `std::thread` 创建。仅应用显式配置的属性，未指定的调度策略、优先级、nice 和 CPU 亲和性沿用原生创建时的继承行为。
+3. 新线程取得 TID，设置 OS 名称（逻辑名截断至 15 字节），应用调度属性并登记到线程表。创建与扫描协调，避免扫描将新线程误判为外部线程。
+4. 创建方等待新线程通过 promise 回报初始化结果。初始化成功后新线程即可执行 `fn()`，不保证晚于 `createThread()` 返回。若初始化失败，新线程跳过 `fn()`，记录配置错误和退出时间，ThreadManager 在调用线程中先 `join()` 再抛出异常。
+
+参数校验、操作系统创建线程或线程初始化失败时，异常应包含 Node 实例名、线程名和失败原因。Node 将异常向上传递，由 Runtime 记录并按[失败回滚流程](runtime.md#4-失败回滚与超时)有序关闭（退出码 `5`）。业务函数自身抛出的异常由线程入口捕获并请求 Runtime 关闭，线程退出时记录 `exit_ns`。
+
+Node 在 `stop()` 中通知工作线程退出并唤醒等待者，在 `join()` 中对每个 `joinable()` 的线程调用 `join()`。部分启动失败时同样回收此前已创建的线程。
 
 ## 3. 已有线程
 
-**自注册**。线程通过 ThreadManager 登记逻辑名称和归属。
+### 3.1 外部线程发现与匹配
 
-- `owner` 为空：归属调用方 Node，属性取 `nodes[<node>].threads.<name>`。
-- `owner` 非空：必须形如 `shared/<x>`，属性取 `thread.external` 中第一条 `owner` 相同且 `match` 匹配 `name` 的规则。
-- 不设置 OS 线程名、不修改栈。属性应用失败：仍登记（`kConfigFailed`）并返回错误，线程继续运行。
-- 同一线程重复注册返回错误。
+`thread.external` 按配置顺序对 OS 线程名做正则整串匹配。例如以下规则将 `dds.udp.0` 和 `dds.recv` 归入 `shared/dds`，限制在 CPU 0、1 上运行。
 
-**规则匹配**：扫描线程 `rtf.thread_scan`（归属 `shared/runtime`，扫描周期待定）
+```json
+{
+  "thread": {
+    "external": [
+      { "match": "dds[.].*", "owner": "shared/dds", "cpus": [0, 1] }
+    ]
+  }
+}
+```
+
+外部线程首次匹配后才应用调度策略、实时优先级、nice 和 CPU 亲和性。两次扫描之间创建并退出的线程可能无法发现。
+
+每次调用 `refresh()` 执行一轮扫描：
 
 1. 枚举 `/proc/self/task/*`，读 `comm`。
-2. 未登记的 TID：需在**连续两次**扫描中出现才处理（避免与自注册竞争）。按 `thread.external` 顺序以 ECMAScript 正则**整串匹配** `comm`，首条命中即登记为 `kRuleMatched` 并应用属性（失败记 ERROR，状态 `kConfigFailed`）；均不命中登记为 `kUnregistered`、owner `unknown`，记一次 WARN。
-3. 已登记 TID 消失：置 `kExited`、记录 `exit_ns`。已退出条目保留 60 秒后从表中移除。
+2. 跳过受管线程和 Runtime 内部线程。首次发现外部线程时，按上述规则匹配 `comm`（ECMAScript 正则），首条命中即登记为 `kRuleMatched` 并应用属性（失败时写入 `config_error` 并记 ERROR）；均不命中登记为 `kUnregistered`、owner `unknown`，保留原调度属性，不告警。
+3. 已登记 TID 消失：若 `exit_ns` 仍为 0，记录本次发现退出的时间。已退出条目保留 60 秒后从表中移除。
 4. 读取所有存活线程的实际属性（`sched_getscheduler`、`sched_getparam`、`getpriority`、`sched_getaffinity`），写入 `actual`。
 
-**漂移检测**：对 `desired` 中已设置的每个字段与 `actual` 比较，任一不一致置 `kDrift`，状态变化时记一次 WARN（恢复一致时置回 `kRunning` 并记 INFO）。Framework 不自动纠正。
+### 3.2 线程快照
 
-**快照**：`GetThreadInfo()` 返回线程表拷贝，`actual` 为最近一次扫描值。
+`getThreadInfo()` 返回全进程线程表的只读快照副本，包含归属、名称、TID、来源、生命周期、配置错误、期望属性和最近一次读取的实际属性。查询不触发扫描或调度变更。
 
-## 4. Framework 内部线程
-
-| 线程 | 归属 | 说明 |
-| --- | --- | --- |
-| 主线程 `main` | `shared/runtime` | 启动时自注册 |
-| `rtf.signal` | `shared/runtime` | `sigwait` 接收关闭信号 |
-| `rtf.thread_scan` | `shared/runtime` | 线程扫描 |
-| `rtf.watchdog` | `shared/runtime` | 生命周期超时监控 |
-
-其调度属性通过 `thread.framework.<线程名去掉 rtf. 前缀>` 配置，规则同 Node 线程。外部库（Log/Trace/Parameter/Monitor/中间件）的内部线程通过 `thread.external` 规则纳管，集成负责人须在默认配置模板中为四项外部基础库的内部线程补齐规则。
+ThreadManager 不判断或纠正属性漂移。Monitor 或上层 Node 根据快照按需检测和告警。

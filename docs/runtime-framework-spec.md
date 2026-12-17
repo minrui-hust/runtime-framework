@@ -157,11 +157,11 @@ ctx.unlisten(id);
 
 #### S05.1 线程创建与属性配置
 
-- 业务主动创建的线程统一使用 `runtime.threads().CreateThread(...)`。
+- 业务主动创建的线程统一使用 `runtime.threads().createThread(...)`。
 - Node 声明线程逻辑名称和执行内容；调度属性由系统集成人员通过部署配置指定，在业务代码执行前生效。
-- 管理属性：线程名称、所属 Node、Linux TID、调度策略、实时优先级、Nice、CPU 亲和性及栈大小。
+- 管理属性：线程名称、所属 Node、Linux TID、调度策略、实时优先级、Nice 和 CPU 亲和性。
 
-线程配置挂在部署配置的对应 Node 实例下（数值仅为示例）：
+业务线程配置统一放在 `thread.nodes.<实例名>.<线程逻辑名>`，按两个名称精确查找。实例名必须已在顶层 `nodes` 中声明（数值仅为示例）：
 
 ```json
 {
@@ -169,7 +169,12 @@ ctx.unlisten(id);
   "nodes": {
     "control": {
       "type": "ControlNode",
-      "threads": {
+      "config": "./config/control.json"
+    }
+  },
+  "thread": {
+    "nodes": {
+      "control": {
         "worker": {
           "policy": "SCHED_FIFO",
           "priority": 90,
@@ -177,8 +182,7 @@ ctx.unlisten(id);
             4
           ]
         }
-      },
-      "config": "./config/control.json"
+      }
     }
   }
 }
@@ -186,21 +190,16 @@ ctx.unlisten(id);
 
 #### S05.2 配置优先级与运行模式
 
-- **配置优先级**：部署配置 > Framework 默认配置（Node 仅在代码中声明逻辑名称与执行内容，不硬编码调度属性）。
-- **Framework 默认配置**：`SCHED_OTHER`、继承默认 `nice` 与 CPU 资源约束、系统默认栈大小。
-- **运行模式**：开发模式自动使用默认值；严格模式要求显式部署配置。
-- **失败处理**：显式调度配置失败时报告错误，并终止对应线程启动。
+- **调度属性**：Node 仅声明线程逻辑名和执行内容。框架只应用部署配置中显式指定的属性，未指定的调度策略、优先级、nice 和 CPU 亲和性沿用直接创建 `std::thread` 时的继承行为。
+- **运行模式**：未匹配到线程配置时，开发模式不干预调度属性，严格模式抛异常。
+- **失败处理**：`createThread()` 失败时抛出异常，不执行业务函数。ThreadManager 在抛出异常前回收已创建但初始化失败的线程。Runtime 捕获异常后有序关闭，退出码为 `5`。
 
-#### S05.3 已有线程注册、配置与监控
+#### S05.3 外部线程发现、配置与快照
 
-- **注册方式**：支持两种方式将非 `CreateThread` 创建的线程（如第三方库、通信中间件线程池）纳入管理，并按实际归属标记（归属单个 Node 或进程级共享，如 `shared/ros2`）：
-  - **线程内自注册**：在线程入口或初始化回调中主动登记当前线程，由 Framework 自动获取其 TID；
-  - **规则匹配**：对黑盒第三方线程，在部署配置中按 OS 线程名模式（如 `dds.*`、`cuda-*`）自动发现并归类。
-- **属性修改**：支持对已注册或规则匹配的外部线程应用调度策略、实时优先级、Nice 及 CPU 亲和性配置（受 OS 限制，不支持修改已创建线程的栈大小）。
-- **线程快照查询**：维护全进程线程视图（归属、名称与 Linux TID 映射、生命周期、期望属性及 OS 实际调度属性），通过 `runtime.threads().GetThreadInfo()` 提供快照，供 Monitor 及外部工具做线程归因。
-- **异常发现**：对比登记表与进程实际线程状态，识别并报告两类异常：
-  - **未注册线程**：绕过 Framework 私自创建的线程（如直接调用 `std::thread` 或未登记的第三方线程）；
-  - **属性漂移**：线程在 OS 中的实际调度策略、优先级或 CPU 亲和性与期望配置不一致。
+- **自动发现**：周期扫描进程内的外部线程，按 OS 线程名依次匹配 `thread.external`。首条命中规则指定所属 Node 或进程级共享归属（如 `shared/ros2`）及调度属性。
+- **属性应用**：首次匹配后应用调度策略、实时优先级、Nice 和 CPU 亲和性。配置生效前线程可能已经运行，扫描间隔内结束的短生命周期线程可能无法发现。
+- **线程快照查询**：维护全进程线程视图（归属、名称与 Linux TID 映射、来源、生命周期、配置错误码、期望属性及 OS 实际调度属性），通过 `runtime.threads().getThreadInfo()` 提供快照，供 Monitor 及外部工具做线程归因。
+- **未匹配线程**：保留在快照中，归属为 `unknown`，不修改调度属性，不因未匹配而告警。
 
 外部线程规则配置示例：
 
@@ -210,7 +209,7 @@ ctx.unlisten(id);
   "thread": {
     "external": [
       {
-        "match": "dds.*",
+        "match": "dds[.].*",
         "owner": "shared/dds",
         "policy": "SCHED_OTHER",
         "cpus": [
@@ -225,12 +224,12 @@ ctx.unlisten(id);
 
 线程信息快照示意：
 
-| TID | 归属 | 名称 | 来源 | 期望属性 | 实际属性（OS） | 状态 |
+| TID | 归属 | 名称 | 来源 | 期望属性 | 实际属性（OS） | 配置错误码 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1021 | `control` | `worker` | 受管 | `FIFO/90, CPU 4` | `FIFO/90, CPU 4` | 正常 |
-| 1025 | `shared/dds` | `dds.udp.0` | 规则匹配 | `OTHER/0, CPU 0-1` | `OTHER/0, CPU 0-1` | 正常 |
-| 1030 | `perception` | `infer` | 受管 | `FIFO/60, CPU 2` | `OTHER/0, CPU 0-7` | 属性漂移 |
-| 1048 | `unknown` | `Thread-4` | 未注册 | — | `OTHER/0, CPU 0-7` | 未注册 |
+| 1021 | `control` | `worker` | 受管 | `FIFO/90, CPU 4` | `FIFO/90, CPU 4` | 0 |
+| 1025 | `shared/dds` | `dds.udp.0` | 规则匹配 | `OTHER/0, CPU 0-1` | `OTHER/0, CPU 0-1` | 0 |
+| 1030 | `perception` | `infer` | 受管 | `FIFO/60, CPU 2` | `OTHER/0, CPU 0-7` | 0 |
+| 1048 | `unknown` | `Thread-4` | 未匹配 | — | `OTHER/0, CPU 0-7` | 0 |
 
 ### S06 Communication Middleware Agnostic
 
@@ -243,7 +242,7 @@ ctx.unlisten(id);
 #### S07.1 总体要求与边界
 
 - 本 Framework 提供 **Log、Trace、Monitor、Parameter** 四项通信无关的本地基础设施能力，均以独立基础库形式交付，支持脱离 Runtime 独立使用。
-- Runtime Core 为基础设施及后续扩展层（ext）提供统一支撑：Session 目录、Node 运行信息查询、线程注册信息查询、动态状态通道及基础库生命周期挂载时机。
+- Runtime Core 为基础设施及后续扩展层（ext）提供统一支撑：Session 目录、Node 运行信息查询、线程快照查询、动态状态通道及基础库生命周期挂载时机。
 - **统一时间基准**：Log、Trace、Monitor 输出的数据均采用可关联的统一时间戳基准（具体时钟与仿真时间机制见 Design T09、T15），确保跨模块排查及上层录制扩展离线分析时可对齐到同一时间轴。
 - 对外控制/查询服务及具体中间件的录制实现（如 LoggerNode、MonitorNode、ParameterNode、RecorderNode 等）归入后续扩展层（ext），不属于本 Spec 范围。
 
@@ -256,7 +255,7 @@ ctx.unlisten(id);
 | 日志格式与标签 | 每条日志自动包含统一时间戳、等级、TID，并支持附带模块/Node 标签，便于多 Node 同进程下的归属识别与过滤 |
 | 等级控制 | 进程全局生效：<br>- **启动配置**：部署配置指定初始等级（默认回退框架值）<br>- **运行期控制**：本地接口查询及动态修改，立即生效 |
 | 生命周期与刷盘 | 在所有 Node `init` 前完成初始化，在所有 Node 完成清理后完成刷盘并关闭，确保启动与退出阶段日志不丢失 |
-| Sink 输出与扩展 | - **默认 Sink**：本地文件 Sink，写入当前 Session 的 `log/` 目录（独立存储，不纳入 Record），负责单文件大小限制与文件级轮转<br>- **扩展 Sink**：支持通过配置或接口按需追加、替换或关闭 Sink（如终端输出或上层 `ext` 转发） |
+| Sink 输出与扩展 | - **默认 Sink**：本地文件 Sink，写入当前 Session 的 `log/` 目录（独立存储，不纳入 Record）。单文件达到大小上限后新建文件继续写入，不删除或覆盖旧文件。历史日志随所属 Session 一并清理<br>- **扩展 Sink**：上层 Node 直接调用 Log 库原生接口追加、替换或关闭 Sink，Runtime Core 不封装这些操作 |
 
 #### S07.3 Trace
 
@@ -266,7 +265,7 @@ ctx.unlisten(id);
 | 数据格式与时间戳 | 每条采集记录包含信号名、结构化数值及统一可关联的时间戳 |
 | 信号查询 | 提供本地接口支持运行期查询当前进程已注册的信号列表及元信息 |
 | 采集控制 | 支持通过启动配置或运行期本地接口按信号名/前缀动态启停与筛选采集（供进程内或后续 `ext` 调用） |
-| Sink 输出与扩展 | - **默认 Sink**：通信无关的本地 Sink，默认写入当前 Session 的 `trace/` 目录<br>- **扩展 Sink**：上层 `ext` 可按需追加、替换或关闭 Sink |
+| Sink 输出与扩展 | - **默认 Sink**：通信无关的本地 Sink，默认写入当前 Session 的 `trace/` 目录<br>- **扩展 Sink**：上层 Node 直接调用 Trace 库原生接口追加、替换或关闭 Sink，Runtime Core 不封装这些操作 |
 
 #### S07.4 Record 对接支撑
 
@@ -295,7 +294,7 @@ ctx.unlisten(id);
 | 功能 | 预期行为 |
 | --- | --- |
 | 分层采集模式 | 支持**常驻低开销统计**（默认开启聚合指标）与**按需详细事件采集**（排障时按需开启）；采集范围、权限及开销按目标平台确定 |
-| Runtime 元数据接入 | 通过 Runtime 内部查询回调获取 Node 状态及线程/TID 映射，实现采集数据的进程内归因 |
+| Runtime 元数据接入 | 通过 Runtime 内部查询回调获取 Node 状态和线程快照，实现采集数据的进程内归因。Monitor 或上层 Node 可按需判断调度属性漂移并告警 |
 | 采集控制 | 支持通过启动配置及运行期本地接口动态启停或切换采集项（供进程内或后续 `ext` 调用） |
 | Sink 输出与扩展 | 采集指标与事件携带统一可关联的时间戳，通过统一 Sink 接口输出：<br>- **默认 Sink**：通信无关的本地 Sink，默认写入当前 Session 的 `monitor/` 目录<br>- **扩展 Sink**：上层 `ext` 可按需追加、替换或关闭 Sink |
 
@@ -353,7 +352,12 @@ int main() {
     },
     "control": {
       "type": "ControlNode",
-      "threads": {
+      "config": "./config/control.json"
+    }
+  },
+  "thread": {
+    "nodes": {
+      "control": {
         "worker": {
           "policy": "SCHED_FIFO",
           "priority": 90,
@@ -361,8 +365,7 @@ int main() {
             4
           ]
         }
-      },
-      "config": "./config/control.json"
+      }
     }
   }
 }
@@ -380,9 +383,9 @@ dflow ad_core.json
 | A02 | `REGISTER_NODE(Type)` | 注册 Node 类型 |
 | A03 | `ctx.listen<T>(key, callback)`、`ctx.unlisten(id)` | 注册和取消动态状态监听 |
 | A04 | `ctx.get<T>(key)`、`ctx.set(key, value)` | 读取及更新进程公共动态状态 |
-| A05 | `runtime.threads().CreateThread(...)`, `runtime.threads().RegisterCurrentThread(...)` | 创建受管理线程及自注册外部线程 |
+| A05 | `runtime.threads().createThread(...)` | 返回由 Node 持有并回收的 `std::thread`，失败抛异常 |
 | A06 | `ctx.getProcessInfo()` | 获取只读进程信息及 Session 路径 |
-| A07 | `ctx.getNodeInfo(name)`、`runtime.threads().GetThreadInfo()` | 按实例名获取单个 Node 的静态信息只读引用，查询线程信息快照 |
+| A07 | `ctx.getNodeInfo(name)`、`runtime.threads().getThreadInfo()` | 按实例名获取单个 Node 的静态信息只读引用，查询线程信息快照 |
 
 ### 公开接口边界
 

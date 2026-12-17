@@ -50,8 +50,40 @@
       "$ref": "#/$defs/session"
     },
     "thread": {
-      "description": "框架线程和外部线程的配置预留，具体字段待定。Node 自有线程在 nodes.<实例名>.threads 中配置。",
-      "type": "object"
+      "description": "进程内线程调度配置。",
+      "type": "object",
+      "properties": {
+        "framework": {
+          "description": "Runtime 内部线程调度配置。",
+          "type": "object"
+        },
+        "nodes": {
+          "description": "按 Node 实例名和线程逻辑名配置调度属性。实例必须在顶层 nodes 中声明。",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/properties/nodes/propertyNames"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "propertyNames": {
+              "description": "线程逻辑名。",
+              "pattern": "^[a-z0-9_]{1,32}$"
+            },
+            "additionalProperties": {
+              "description": "该线程的调度属性。",
+              "type": "object"
+            }
+          }
+        },
+        "external": {
+          "description": "按顺序匹配 OS 线程名的外部线程规则。",
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      },
+      "additionalProperties": false
     },
     "log": {
       "description": "日志配置预留，具体字段待定。",
@@ -93,10 +125,6 @@
           "description": "可选的业务配置文件路径。相对路径以部署文件所在目录为基准。Node 自行读取、解析和校验，并决定是否允许省略。",
           "type": "string",
           "minLength": 1
-        },
-        "threads": {
-          "description": "Node 线程配置预留，具体字段待定。",
-          "type": "object"
         }
       },
       "additionalProperties": false
