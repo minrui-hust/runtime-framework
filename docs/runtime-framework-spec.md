@@ -35,7 +35,6 @@
 | Runtime | 进程内的 Framework 管理者，只管理当前单个进程内的 Node 组合部署及生命周期。 |
 | Context | 由 Runtime 持有，保存进程信息、Session 信息和共享状态。 |
 | Session | 一次 Runtime 启动对应的运行会话及其目录。 |
-| 责任 Node | 负责更新某项动态属性的 Node。 |
 | 扩展层（ext） | 位于 Runtime Framework 之上的可选适配层，负责具体通信中间件集成及对外基础设施服务节点，独立于本 Spec 设计。 |
 | 开发模式 / 严格模式 | 开发模式自动使用默认配置；严格模式要求显式部署配置。 |
 | 组合部署 / 独立运行 | Runtime 创建并持有 Node / 调用者创建并持有 Node。 |
@@ -49,7 +48,7 @@
 | S01 | Node Model | 定义统一 Node 基类及运行接口。 |
 | S02 | Node Factory & Deployment | 通过工厂和配置实现单进程内 Node 实例化与组合部署。 |
 | S03 | Lifecycle Management | 统一管理 Node 生命周期、运行状态查询及异常处理。 |
-| S04 | Runtime Context | 提供进程内运行环境、Session 目录及轮转、动态状态读写及异步通知。 |
+| S04 | Runtime Context | 提供进程内运行环境、Session 目录及轮转、动态状态读写及按键同步监听。 |
 | S05 | Thread Management | 统一线程创建、调度属性配置及运行信息查询。 |
 | S06 | Communication Middleware Agnostic | Runtime Core 与本地基础库均不绑定通信中间件，Node 自主选择通信实现。 |
 | S07 | Infrastructure Capabilities | 提供通信无关的本地基础库（Log、Trace、Monitor、Parameter）及 Core 支撑能力。 |
@@ -63,7 +62,7 @@
 
 - Node 是基本运行单元，负责业务逻辑及资源管理。
 - Runtime 通过 `init(Runtime&)`、`start()`、`stop()`、`join()`、`fini()` 驱动 Node。派生类重写 `init` 时须先调用基类实现。
-- Node 可重写 `onContextChanged()` 响应状态变化。
+- Node 可通过 Context 监听指定键的状态变化。
 
 ### S02 Node Factory & Deployment
 
@@ -112,7 +111,7 @@
 | --- | --- | --- |
 | 进程公共静态属性 | `Runtime ID`、`Session ID`、`Process Name`、运行目录、`Build Version`（进程构建版本，用于溯源） | 统一归入只读进程信息结构体（或只读 key-value 元数据）按需增补字段；不为单个新字段膨胀 Context 接口，初始化后只读 |
 | Node 实例静态属性 | 实例名、类型、配置路径 | Node 自行读取和校验业务配置 |
-| 进程公共动态属性 | 不在 Core 中硬编码具体业务状态（示例：工作模式、录制状态、调试状态） | 统一通过 `Get<T>()` / `Set<T>()` 按类型扩展，每种类型约定单一责任 Node；仅用于少量进程级共享运行状态，不替代常规通信消息或参数系统 |
+| 进程公共动态属性 | 不在 Core 中硬编码具体业务状态（示例：工作模式、录制状态、调试状态） | 用 `key` 标识变量，`T` 约束值类型；仅用于少量进程级共享运行状态，不替代常规通信消息或参数系统 |
 
 #### S04.2 Session 管理
 
@@ -141,42 +140,18 @@ runtime/
 
 #### S04.3 Dynamic Context
 
-- **读写方式**：Node 通过 `runtime_->context()` 获取 Context；读取状态调用 `ctx.Get<T>()`（返回线程安全的值或快照），责任 Node 修改状态调用 `ctx.Set<T>(new_state)`（每项动态属性约定单一责任 Node）。
-- **异步通知语义**：
-  - `Set` 更新状态并触发通知后**立即返回**，不在调用方线程中同步执行其他 Node 的回调，不阻塞写入方。
-  - 状态变化由 Runtime 异步派发至各监听 Node 的 `onContextChanged(change)`；接收方在回调中通过 `ctx.Get<T>()` 读取最新状态。
-  - 短时间内的多次更新允许合并通知，Node 以最新状态为准；回调在 Context 锁之外执行。
-- **生命周期边界保证**：
-  - 仅向**已完成 `init` 且尚未进入 `stop`** 的 Node 派发通知；未初始化或已进入停止/销毁流程的 Node 不会收到回调（细化状态边界随 Design T01 确定）。
-  - 停止时关闭通知入口，Node 销毁前保证所有在途回调执行完毕。
-- **独立运行**：独立运行时支持主动读取，按需使用本地通知派发。
-
-概念示例（写入与接收通知）：
+- Node 通过 `runtime_->context()` 访问动态状态。不同键可使用相同类型。
+- `listen<T>(key, callback)` 注册监听并返回 ID，`unlisten(id)` 取消监听。
+- 每次成功写入后，`set` 在调用线程中、Context 锁外按注册顺序执行该键的回调，传入本次写入的值。并发写入时回调可能并发执行。
+- 组合部署和独立运行使用相同机制。释放回调依赖的资源前须取消监听并确保在途回调已结束。
 
 ```cpp
-// 责任 Node：在业务/控制逻辑中更新动态状态
-class ControlOrInfraNode : public Node {
-public:
-    using Node::Node;
-    void StartRecording() {
-        runtime_->context().Set<RecordingState>(RecordingState::kActive);  // 更新后立即返回，Runtime 异步通知其他 Node
-    }
-};
-
-// 监听 Node：重载 onContextChanged 响应变化
-class PerceptionNode : public Node {
-public:
-    using Node::Node;
-    void onContextChanged(const ContextChange& change) override {
-        if (change.Contains<RecordingState>()) {
-            auto state = runtime_->context().Get<RecordingState>();  // 以最新状态为准
-            // 按需调整内部 Trace / 调试行为
-        }
-    }
-};
+auto id = ctx.listen<bool>("recording", [this](bool active) {
+    updateRecordingState(active);
+});
+ctx.set("recording", true);
+ctx.unlisten(id);
 ```
-
-> 以上为概念用法，具体类型系统与通知机制待设计（Design T03、T05）。
 
 ### S05 Thread Management
 
@@ -298,7 +273,7 @@ public:
 具体录制后端（如 rosbag2/MCAP）与通信数据录制归入扩展层（ext）；本 Framework 仅预留以下跨模块协作支撑与约定：
 
 - **存储目录支撑**：Runtime Core 在当前 Session 下提供 `record/` 子目录，供上层录制扩展统一落盘，使同一次运行的 `config/`、`log/`、`trace/`、`monitor/`、`record/` 归档在同一 Session 目录内。
-- **状态联动协作**：不将录制状态硬编码进 Core；上层录制扩展与业务 Node / Monitor 通过 Dynamic Context 机制传递约定的录制状态（如 `RecordingState`），在录制启停时实现异步联动（例如录制期间按需开启详细 Trace 或 Monitor 事件采集）。
+- **状态联动协作**：不将录制状态硬编码进 Core；上层录制扩展与业务 Node / Monitor 通过 Dynamic Context 机制传递约定的录制状态（如布尔键 `recording`），在录制启停时同步触发回调（例如录制期间按需开启详细 Trace 或 Monitor 事件采集）。
 
 #### S07.5 Parameter
 
@@ -320,7 +295,7 @@ public:
 | 功能 | 预期行为 |
 | --- | --- |
 | 分层采集模式 | 支持**常驻低开销统计**（默认开启聚合指标）与**按需详细事件采集**（排障时按需开启）；采集范围、权限及开销按目标平台确定 |
-| Runtime 元数据接入 | 通过 `ctx.getAllNodeInfo()`、`runtime.threads().GetThreadInfo()` 获取 Node 状态及线程/TID 映射，实现采集数据的进程内归因 |
+| Runtime 元数据接入 | 通过 Runtime 内部查询回调获取 Node 状态及线程/TID 映射，实现采集数据的进程内归因 |
 | 采集控制 | 支持通过启动配置及运行期本地接口动态启停或切换采集项（供进程内或后续 `ext` 调用） |
 | Sink 输出与扩展 | 采集指标与事件携带统一可关联的时间戳，通过统一 Sink 接口输出：<br>- **默认 Sink**：通信无关的本地 Sink，默认写入当前 Session 的 `monitor/` 目录<br>- **扩展 Sink**：上层 `ext` 可按需追加、替换或关闭 Sink |
 
@@ -403,11 +378,11 @@ dflow ad_core.json
 | --- | --- | --- |
 | A01 | `init(Runtime&)`、`start()`、`stop()`、`join()`、`fini()` | 实现及控制 Node 生命周期 |
 | A02 | `REGISTER_NODE(Type)` | 注册 Node 类型 |
-| A03 | `Node::onContextChanged(change)` | 响应动态 Context 变化 |
-| A04 | `ctx.Get<T>()`, `ctx.Set<T>()` | 读取及更新进程公共动态状态 |
+| A03 | `ctx.listen<T>(key, callback)`、`ctx.unlisten(id)` | 注册和取消动态状态监听 |
+| A04 | `ctx.get<T>(key)`、`ctx.set(key, value)` | 读取及更新进程公共动态状态 |
 | A05 | `runtime.threads().CreateThread(...)`, `runtime.threads().RegisterCurrentThread(...)` | 创建受管理线程及自注册外部线程 |
-| A06 | `ctx.GetProcessInfo()`、`ctx.session()` | 获取只读进程信息及 Session 路径 |
-| A07 | `ctx.getAllNodeInfo()`, `runtime.threads().GetThreadInfo()` | 查询全进程 Node 运行状态及线程信息快照 |
+| A06 | `ctx.getProcessInfo()` | 获取只读进程信息及 Session 路径 |
+| A07 | `ctx.getNodeInfo(name)`、`runtime.threads().GetThreadInfo()` | 按实例名获取单个 Node 的静态信息只读引用，查询线程信息快照 |
 
 ### 公开接口边界
 

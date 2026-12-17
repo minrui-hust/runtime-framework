@@ -9,7 +9,7 @@ ParameterManager 负责把外部参数库接入 Runtime，统一配置加载顺�
 | 项 | 规定 |
 | --- | --- |
 | 初始化时机 | 步骤 7；Node `init(Runtime&)` 之前完成文件加载 |
-| 文件路径 | 快照使用 `ctx.session().config_dir / "parameters.json"`，持久化使用 `ctx.session().persistent_dir / "parameter/params.json"` |
+| 文件路径 | 快照使用 `ctx.getProcessInfo().config_dir / "parameters.json"`，持久化使用 `ctx.getProcessInfo().persistent_dir / "parameter/params.json"` |
 | 命名空间 | 每个 Node 的参数以 `<node_name>.` 为前缀声明（`node_name` 取自 `name_`），保证同类型多实例互不冲突 |
 | 加载优先级 | `persistent/parameter/params.json` > `parameter.file` > 声明默认值。ParameterManager 初始化时加载两个文件作为“覆盖值”；Node 声明参数时取最高优先级的覆盖值，校验失败则声明返回错误，Node 应使 `init(Runtime&)` 返回 `false` |
 | 未使用覆盖值 | `ParameterManager::onNodesInitialized` 中对未匹配任何声明的覆盖键逐条记 WARN |

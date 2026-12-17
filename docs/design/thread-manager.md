@@ -87,7 +87,6 @@ class ThreadRegistration {  // RAII：析构时将该线程标记为 kExited
 | --- | --- | --- |
 | 主线程 `main` | `shared/runtime` | 启动时自注册 |
 | `rtf.signal` | `shared/runtime` | `sigwait` 接收关闭信号 |
-| `rtf.notify` | `shared/runtime` | 通知派发 |
 | `rtf.thread_scan` | `shared/runtime` | 线程扫描 |
 | `rtf.watchdog` | `shared/runtime` | 生命周期超时监控 |
 

@@ -132,7 +132,7 @@ dflow 在 `dflow` 命名空间提供进程级运行管理。Runtime 通过统一
 | --- | --- | --- |
 | `Node` | 业务实现基类 | 公开 |
 | `Runtime` | 持有各组件和 Node，编排生命周期，更新 Node 状态并协调退出 | 服务接口公开，编排内部使用 |
-| `Context` | 集中保存进程信息、Session 信息、Node 状态及共享动态状态，派发变化通知 | 通过 Runtime 访问 |
+| `Context` | 集中保存进程信息（含 Session）、Node 信息及共享动态状态，同步调用指定键的监听器 | 通过 Runtime 访问 |
 | `ThreadManager` | 线程创建、调度属性应用、注册、扫描、漂移检测 | 通过 Runtime 访问 |
 | `SessionManager` | Session 创建、锁、快照、软链接、轮转 | 内部 |
 | `Logger` | 配置外部日志库、输出目录和标签，退出时刷盘 | 内部 |
@@ -162,15 +162,15 @@ classDiagram
     Logger --> Context : 读取日志目录
     Tracer --> Context : 读取采集目录
     ParameterManager --> Context : 读取快照和持久化目录
-    Monitor --> Context : 读取目录、Node 状态和动态状态
+    Monitor --> Context : 读取目录和动态状态
     Monitor ..> ThreadManager : 查询线程信息
 ```
 
 **构造与初始化**。Runtime 在构造各组件时传入同一个 Context。组件保存非拥有引用，构造阶段只绑定引用。进程和会话信息在 [Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程) 步骤 3–4 填充完毕后，其他组件才读取这些信息。
 
-- SessionManager 持有 `Context&`，用于写入会话信息。ThreadManager、Logger、Tracer、ParameterManager 和 Monitor 持有 `const Context&`。Monitor 的状态订阅由 Runtime 登记和注销。
+- SessionManager 持有 `Context&`，用于填充 `ProcessInfo` 中的 Session ID 和目录。ThreadManager、Logger、Tracer、ParameterManager 和 Monitor 持有 `const Context&`。Runtime 为 Monitor 注册和注销录制状态监听器。
 - Context 最先构造、最后析构。Runtime 在绑定后保持地址稳定，确保组件引用和 Node 对 Runtime 的引用始终有效。
-- Monitor 从持有的 Context 引用读取 Node 状态快照，通过查询回调获取线程信息（[Monitor](design/monitor.md)）。
+- Monitor 通过 Runtime 提供的内部回调获取 Node 运行状态和线程快照（[Monitor](design/monitor.md)）。
 
 同名工作线程按所属 Node 区分。例如，perception 和 planning 各自的 `worker` 使用各自的部署配置。
 
@@ -214,7 +214,7 @@ flowchart TD
 | [Runtime](design/runtime.md) | [职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[启动与运行流程](design/runtime.md#2-启动与运行流程)、[关闭顺序](design/runtime.md#3-关闭顺序)、[失败回滚与超时](design/runtime.md#4-失败回滚与超时)、[关闭请求与退出码](design/runtime.md#5-关闭请求与退出码)、[异常退出与恢复](design/runtime.md#6-异常退出与恢复) |
 | [Node](design/node.md) | [职责与接口](design/node.md#1-职责与接口)、[生命周期与状态机](design/node.md#2-生命周期与状态机)、[注册与实例化](design/node.md#3-注册与实例化) |
 | [Context](design/context.md) | [职责、接口与关键成员](design/context.md#1-职责接口与关键成员)、[静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[动态状态类型](design/context.md#3-动态状态类型)、[状态读写](design/context.md#4-状态读写)、[变化通知](design/context.md#5-变化通知) |
-| [SessionManager](design/session-manager.md) | [职责与目录布局](design/session-manager.md#1-职责与目录布局)、[创建流程](design/session-manager.md#2-创建流程)、[轮转](design/session-manager.md#3-轮转)、[session.json 与结束状态](design/session-manager.md#4-sessionjson-与结束状态)、[独立运行](design/session-manager.md#5-独立运行) |
+| [SessionManager](design/session-manager.md) | [职责与目录布局](design/session-manager.md#1-职责与目录布局)、[创建流程](design/session-manager.md#2-创建流程)、[轮转](design/session-manager.md#3-轮转)、[独立运行](design/session-manager.md#4-独立运行) |
 | [ThreadManager](design/thread-manager.md) | [职责与数据结构](design/thread-manager.md#1-职责与数据结构)、[CreateThread](design/thread-manager.md#2-createthread)、[已有线程](design/thread-manager.md#3-已有线程)、[Framework 内部线程](design/thread-manager.md#4-framework-内部线程) |
 | [ParameterManager](design/parameter-manager.md) | [职责与运行约定](design/parameter-manager.md#1-职责与运行约定)、[外部库验收要求](design/parameter-manager.md#2-外部库验收要求) |
 | [Logger](design/logger.md) | [职责与运行约定](design/logger.md#1-职责与运行约定)、[外部库验收要求](design/logger.md#2-外部库验收要求) |
@@ -257,7 +257,7 @@ flowchart TD
 | 编号 | 决策 | 理由 | 未采用的备选 | 章节 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | D01 | 语言标准 C++17，构建 CMake ≥ 3.16，平台仅 Linux | 车载工具链普遍支持；线程/调度/`/proc` 依赖 Linux | C++20（工具链覆盖不足） | [技术基线](#c3-技术基线) | 待确认 |
-| D02 | 部署配置、参数文件、快照与会话元数据统一使用 JSON | 复用 dflow::Config，避免跨格式转换 | 引入第二种配置格式 | [技术基线](#c3-技术基线)、[Node · 注册与实例化](design/node.md#3-注册与实例化)、[使用与部署](#1-使用与部署) | 已确认 |
+| D02 | 部署配置、参数文件与快照统一使用 JSON | 复用 dflow::Config，避免跨格式转换 | 引入第二种配置格式 | [技术基线](#c3-技术基线)、[Node · 注册与实例化](design/node.md#3-注册与实例化)、[使用与部署](#1-使用与部署) | 已确认 |
 | D03 | Runtime 直接持有 Logger、Tracer、ParameterManager、Monitor，业务使用外部库原生接口 | 集成细节由具体类负责 | 通用插件体系 | [ParameterManager](design/parameter-manager.md)、[Logger](design/logger.md)、[Tracer](design/tracer.md)、[Monitor](design/monitor.md) | 已确认 |
 | D04 | `dflow` 直接依赖 Log 外部库；四项外部库均不依赖 `dflow` | Core 自身需要日志；保持全部基础库可独立使用 | Core 内置独立日志（重复实现） | [工程组织与构建](#23-工程组织与构建) | 待确认 |
 | D05 | 默认按 libraries 在启动时动态加载业务库，支持编译期链接及混合部署 | 新增业务类型无需重编通用入口 | 仅编译期链接、运行中热替换 | [工程组织与构建](#23-工程组织与构建)、[CFG（JSON 配置）](#13-cfgjson-配置)、[Node · 注册与实例化](design/node.md#3-注册与实例化) | 已确认 |
@@ -269,18 +269,18 @@ flowchart TD
 | D11 | 关闭信号由专用线程 `sigwait` 处理，主线程在创建任何线程前屏蔽信号；崩溃信号交给 Log 外部库 | 避免异步信号处理函数中的不安全操作 | 传统 `signal` 处理函数 | [Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[Runtime · 关闭请求与退出码](design/runtime.md#5-关闭请求与退出码) | 待确认 |
 | D12 | 退出码表固定（0–6 Framework 保留，业务码 ≥ 10） | 供进程管理器区分故障类型 | 统一非 0 | [Runtime · 关闭请求与退出码](design/runtime.md#5-关闭请求与退出码) | 待确认 |
 | D13 | Runtime ID 为每次启动生成的 UUIDv4；Session ID 等于目录名 | Runtime ID 不依赖时钟，未校时也全局唯一 | Runtime ID 与 Session ID 合一 | [Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程) | 待确认 |
-| D14 | Session 目录名使用本地时间，同名追加 `_N`；排序与轮转只依据 `.session_seq` 单调序号 | 解决同秒重启与未校时导致的乱序 | 按目录名或 mtime 排序 | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 轮转](design/session-manager.md#3-轮转) | 待确认 |
-| D15 | 活动 Session 以 `session.lock` 的 `flock` 识别；同名进程互斥以 `.process.lock` 实现（仅托管模式） | 进程崩溃时内核自动释放锁，无残留误判 | PID 文件（PID 复用导致误判） | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · session.json 与结束状态](design/session-manager.md#4-sessionjson-与结束状态) | 待确认 |
-| D16 | `max_sessions` 默认 10，计数包含当前 Session；无 `session.json` 的目录永不删除 | 防止误删 `persistent` 及人工放置的数据 | 按时间/空间配额清理 | [SessionManager · 轮转](design/session-manager.md#3-轮转) | 待确认 |
-| D17 | 独立运行在进入 run 后创建 Session，默认进程名取可执行文件名 | 两种模式复用环境初始化流程 | 构造时创建 | [SessionManager · 独立运行](design/session-manager.md#5-独立运行) | 待确认 |
+| D14 | Session 目录名使用本地时间，同名追加 `_N`；扫描已有 `session.lock`，取最大有效序号加一，按序号轮转 | 解决同秒重启与未校时导致的乱序 | 按目录名或 mtime 排序 | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 轮转](design/session-manager.md#3-轮转) | 待确认 |
+| D15 | 组合部署通过 `.process.lock` 限制同一会话根目录下的同名进程，冲突时退出码为 3。独立运行不受此限制 | 进程崩溃时内核自动释放锁，无残留误判 | PID 文件（PID 复用导致误判） | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 独立运行](design/session-manager.md#4-独立运行) | 已确认 |
+| D16 | `max_sessions` 默认 10，计数包含当前 Session；只清理可加锁且轮转序号有效的历史 Session | 防止误删 `persistent` 及人工放置的数据 | 按时间/空间配额清理 | [SessionManager · 轮转](design/session-manager.md#3-轮转) | 待确认 |
+| D17 | 独立运行在进入 run 后创建 Session，默认进程名取可执行文件名 | 两种模式复用环境初始化流程 | 构造时创建 | [SessionManager · 独立运行](design/session-manager.md#4-独立运行) | 待确认 |
 | D18 | Node 借用 Runtime，Context 只承担进程信息、动态状态和通知 | Node 自带实例身份 | 为每个 Node 分配运行环境视图 | [总体架构](#2-总体架构)、[Context](design/context.md) | 已确认 |
-| D19 | 动态状态类型须用 `RTF_CONTEXT_STATE(T, name)` 声明唯一名；未 `Set` 时 `Get` 返回 `T{}` | 编译期约束 + 可读名称（日志、Monitor）；避免空值语义 | `std::optional<T>` 返回值 | [Context · 动态状态类型](design/context.md#3-动态状态类型)、[Context · 状态读写](design/context.md#4-状态读写) | 待确认 |
-| D20 | 首个 `Set` 者自动成为该状态的唯一写入方，之后他人写入被拒绝 | 无需额外配置即可强制单一写入方 | 在配置中预先声明写入方 | [Context · 状态读写](design/context.md#4-状态读写) | 待确认 |
-| D21 | `Set` 不比较新旧值，每次均产生通知 | 不要求 `T` 实现 `operator==`，语义简单 | 值相同不通知 | [Context · 状态读写](design/context.md#4-状态读写) | 待确认 |
-| D22 | 每进程一个通知派发线程，按注册顺序串行回调；回调须非阻塞，超时仅告警 | 实现简单、顺序确定 | 每 Node 独立派发线程（线程数增加） | [Context · 变化通知](design/context.md#5-变化通知) | 待确认 |
+| D19 | 按 `key` 区分变量，首次写入或监听绑定类型，未写入时读取返回 `T{}` | 同类型变量可独立使用 | 按类型标识变量 | [Context](design/context.md) | 待确认 |
+| D20 | `listen<T>(key, callback)` 返回监听 ID，`unlisten(id)` 取消监听 | 只接收指定键的变化 | 向全部 Node 广播 | [Context](design/context.md) | 已确认 |
+| D21 | 每次成功的 `set` 都触发监听回调 | 无需比较值是否相等 | 值相同不通知 | [Context](design/context.md) | 待确认 |
+| D22 | 在 `set` 调用线程中释放锁后按注册顺序同步执行回调 | 简化执行流程 | 专用线程异步派发 | [Context](design/context.md) | 已确认 |
 | D24 | 日志 Node 标签通过线程局部变量由 Framework 自动设置 | Node 零改动即可区分归属 | 每条日志手动带标签 | [Logger](design/logger.md) | 待确认 |
 | D25 | 参数命名空间固定为 `<node_name>.`；运行期变更回调在修改方线程同步执行；仅显式调用时持久化 | 同类型多实例不冲突；语义确定 | 自动持久化；回调异步派发 | [ParameterManager](design/parameter-manager.md) | 待确认 |
-| D26 | Monitor 通过线程元数据回调 + 自定义 `RuntimeCollector` 接入 Runtime 归因信息，`RecordingState` 联动由 `Monitor` 桥接 | 外部 Monitor 库零依赖 `dflow`，同时支持独立运行与进程内归因 | 外部监控库直接依赖 `dflow::Runtime` | [Monitor](design/monitor.md) | 待确认 |
+| D26 | Monitor 通过线程元数据回调 + 自定义 `RuntimeCollector` 接入 Runtime 归因信息，录制状态联动由 `Monitor` 桥接 | 外部 Monitor 库零依赖 `dflow`，同时支持独立运行与进程内归因 | 外部监控库直接依赖 `dflow::Runtime` | [Monitor](design/monitor.md) | 待确认 |
 | D27 | `CreateThread` 在新线程内先应用调度属性再执行业务函数，失败则不执行并返回错误 | 满足“业务代码执行前生效、失败终止启动” | 创建后由外部线程设置（存在竞态窗口） | [ThreadManager · CreateThread](design/thread-manager.md#2-createthread) | 待确认 |
 | D28 | 未登记线程须在连续两次扫描中出现才判定；漂移只检测显式配置字段，且不自动纠正 | 避免与自注册竞争造成误报；纠正策略属于集成决策 | 自动纠正属性 | [ThreadManager · 已有线程](design/thread-manager.md#3-已有线程) | 待确认 |
 | D29 | 按部署 Schema 检查未知键，仅校验业务配置路径的类型和非空约束，保留组件占位字段；相对路径相对部署配置文件目录解析 | 尽早暴露拼写错误；路径与工作目录无关 | 忽略未知键；相对工作目录 | [CFG（JSON 配置）](#13-cfgjson-配置) | 待确认 |
@@ -289,9 +289,9 @@ flowchart TD
 | D32 | 默认 FlowNode 单线程驱动一个 Executor，派生类自定执行模型 | 线程归 Node，Module 专注数据流 | Runtime 统一编排执行器 | [拆分 Node 与 FlowNode](#41-拆分-node-与-flownode)、[调整执行和停止行为](#43-调整执行和停止行为) | 已确认 |
 | D33 | 单库 `libdflow.so`，启动目标 `dflow_main` 输出为 `dflow` | 沿用现有库名，简化业务链接和部署 | 按内部模块分别建库 | [工程组织与构建](#23-工程组织与构建)、[CLI](#12-cli) | 已确认 |
 | D34 | Node 和 Module 分别继承 `EnableFactory<Node>` 和 `EnableFactory<Module>` | 复用工厂逻辑并隔离类型 | 共用注册表或另建专用工厂 | [调整注册与创建逻辑](#42-调整注册与创建逻辑) | 已确认 |
-| D35 | Context 集中保存进程和会话信息，基础库组件通过 `ctx.session()` 读取路径 | SessionManager 统一负责目录操作，使用方只读路径 | 各组件直接查询 SessionManager | [类关系图](#22-类关系图)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[ParameterManager](design/parameter-manager.md)、[Logger](design/logger.md)、[Tracer](design/tracer.md)、[Monitor](design/monitor.md) | 已确认 |
+| D35 | Context 集中保存进程和会话信息，基础库组件通过 `ctx.getProcessInfo()` 读取路径 | SessionManager 统一负责目录操作，使用方只读路径 | 各组件直接查询 SessionManager | [类关系图](#22-类关系图)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[ParameterManager](design/parameter-manager.md)、[Logger](design/logger.md)、[Tracer](design/tracer.md)、[Monitor](design/monitor.md) | 已确认 |
 | D36 | 构造仅保存配置和建立依赖，两个 run 重载管理环境及 Node 生命周期，析构兜底 | 统一运行流程，外部实例保留调用者所有权 | 公开多阶段接口或构造时启动服务 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[独立运行](#112-独立运行) | 已确认 |
-| D37 | Runtime 仅通过 context() 和 threads() 暴露组件，Context 提供 Node 快照，Runtime 保留 requestShutdown() | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
+| D37 | Runtime 仅通过 context() 和 threads() 暴露组件，Context 按实例名提供只读 Node 信息，Runtime 保留 requestShutdown() | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
 | D38 | 一份部署文件对应一个进程，部署字段直接放在顶层，省略 name 时使用文件名去掉扩展名 | 简化常用配置 | 嵌套进程对象并强制填写进程名 | [组合部署](#111-组合部署)、[CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 | D39 | 部署 JSON 以 dflow.schema.json 定义结构与字段说明，运行时补充环境校验 | 编辑器、启动入口和 --check 共用配置约束 | 在文档和代码中重复维护字段表 | [CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 
@@ -305,9 +305,9 @@ flowchart TD
 
 - 启动、关闭、异常处理与退出码（D06、D07、D08、D09、D10、D11、D12）
 
-- Session 标识、锁与轮转（D13、D14、D15、D16、D17）
+- Session 标识与轮转（D13、D14、D16、D17）
 
-- 动态状态与通知（D19、D20、D21、D22）
+- 动态状态与通知（D19、D21）
 
 - 日志标签、参数生效及监控接入（D24、D25、D26）
 
@@ -320,7 +320,7 @@ flowchart TD
 | T07 | ROS Context、Executor 等中间件共享资源管理 | ext |
 | T11 | Monitor 基础库内部设计与实现（M01–M07 采集器、埋点热路径、GPU 扩展等） | 外部 Monitor 基础库专项设计 |
 | T12 | 安全关键状态切换及故障隔离 | 范围外（业务协调与安全门禁） |
-| T15 | Trace/Monitor/通信数据接入 Record 的录制后端与策略 | ext；Core 已提供 `record/` 目录、`RecordingState` 约定 |
+| T15 | Trace/Monitor/通信数据接入 Record 的录制后端与策略 | ext；Core 已提供 `record/` 目录、`recording` 布尔键约定 |
 | — | Node 依赖声明与并行启动 | v2 |
 | — | 对外控制/查询服务（LoggerNode、MonitorNode、ParameterNode、RecorderNode） | ext |
 
@@ -342,13 +342,13 @@ dflow 在单个进程中运行一个或多个 Node。部署人员通过 JSON 选
 | DT04 | Core 通信无关；通信机制由 Node 或 ext 选择。 |
 | DT05 | Node 管理业务线程并决定执行方式，Runtime 统一提供线程服务。 |
 | DT06 | Runtime 提供服务入口，Node 保留自身身份与配置，Context 存储进程信息和动态状态。 |
-| DT07 | 环境变化采用异步通知；安全关键切换不经过 Context（范围外）。 |
+| DT07 | 环境变化按键同步通知；安全关键切换不经过 Context（范围外）。 |
 | DT08 | Node 声明线程，部署配置决定调度属性，OS 执行调度。 |
 | DT09 | 开发模式默认可运行；严格模式强制显式配置。 |
 | DT10 | 优先复用成熟库及 OS 能力。 |
-| DT11 | Context 表达当前状态；通知可合并，以最新值为准。 |
+| DT11 | Context 保存最新状态，每次回调接收对应写入的值。 |
 | DT12 | Node 支持 Runtime 托管与独立运行，两者复用同一套 Context 与线程机制。 |
-| DT13 | 每项动态状态只有一个责任方写入。 |
+| DT13 | 监听方负责在释放相关资源前取消监听。 |
 | DT14 | Runtime、Context、ThreadManager、Session 均以进程为作用域。 |
 | DT15 | Framework 管理 Session 目录生命周期；各基础库管理目录内文件内容。 |
 | DT16 | 基础库提供能力；ext 提供对外服务；Framework 提供运行环境与信息查询。 |

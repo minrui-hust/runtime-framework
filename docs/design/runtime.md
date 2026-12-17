@@ -4,7 +4,7 @@
 
 ## 1. 职责、接口与关键成员
 
-Runtime 只公开两个组件访问入口。业务通过 `context()` 获取进程信息、目录、Node 状态及共享动态状态，通过 `threads()` 使用线程服务。SessionManager、ParameterManager、Logger、Tracer 和 Monitor 由 Runtime 内部持有。业务直接调用外部日志、参数、Trace 和监控库的原生接口。
+Runtime 只公开两个组件访问入口。业务通过 `context()` 获取进程信息、目录、Node 静态信息及共享动态状态，通过 `threads()` 使用线程服务。SessionManager、ParameterManager、Logger、Tracer 和 Monitor 由 Runtime 内部持有。业务直接调用外部日志、参数、Trace 和监控库的原生接口。
 
 ```cpp
 namespace dflow {
@@ -54,7 +54,7 @@ class Runtime {
 | 对象销毁 | Runtime 逆序销毁 | 调用者在返回后销毁 |
 | 运行服务 | 部署配置 | 默认配置，使用相同的 Context、线程服务、通知和退出机制 |
 
-调用者保证 Node 在整个调用期间有效，且 Runtime 的对象寿命覆盖 Node。运行结束所需的资源释放应在 `fini()` 完成；返回后 Node 析构函数不能依赖已经关闭的运行服务。独立运行的 Session 规则见 [SessionManager · 独立运行](session-manager.md#5-独立运行)。
+调用者保证 Node 在整个调用期间有效，且 Runtime 的对象寿命覆盖 Node。运行结束所需的资源释放应在 `fini()` 完成；返回后 Node 析构函数不能依赖已经关闭的运行服务。独立运行的 Session 规则见 [SessionManager · 独立运行](session-manager.md#4-独立运行)。
 
 自带入口的应用将解析后的配置传给 `Runtime(const Config&)`，再调用 `run()`。该调用阻塞至关闭完成。
 
@@ -68,13 +68,13 @@ class Runtime {
 | --- | --- | --- |
 | 1 | 启动入口解析 CLI，读取部署 JSON，省略进程名时使用配置文件名去掉扩展名，解析相对路径并保留原始配置供快照使用 | stderr，2 |
 | 2 | 组合部署按 [JSON Schema](../runtime-framework-design.md#131-json-schema) 校验部署 JSON，再按 [Node · 注册与实例化](node.md#3-注册与实例化) 加载业务库，再检查注册冲突、Node 类型及实例名。创建线程前屏蔽 `SIGINT`、`SIGTERM`、`SIGHUP` | stderr，2 |
-| 3 | SessionManager 按模式获取进程锁，创建 Session、写快照、更新 `current`、轮转并将 SessionInfo 写入 Context（[SessionManager](session-manager.md)） | stderr，3 |
-| 4 | Runtime 补齐 Context 的 ProcessInfo，初始化动态状态并准备 ThreadManager | stderr，3 |
+| 3 | SessionManager 按模式获取进程锁，创建 Session、写快照、更新 `current`、轮转并将 Session ID 和目录写入 `ProcessInfo`（[SessionManager](session-manager.md)） | stderr，3 |
+| 4 | Runtime 补齐 `ProcessInfo` 的进程字段并将其设为只读，初始化动态状态并准备 ThreadManager | stderr，3 |
 | 5 | 初始化 Logger | stderr，4 |
-| 6 | 启动 Runtime 内部线程：信号线程、通知派发线程、线程扫描线程、看门狗 | 4 |
+| 6 | 启动 Runtime 内部线程：信号线程、线程扫描线程、看门狗 | 4 |
 | 7 | 依次初始化 Tracer、ParameterManager、Monitor | 4，回滚已初始化组件 |
-| 8 | 组合部署逐个调用 `Node::Create`；独立运行直接使用传入的 Node | 2，进入步骤 13 |
-| 9 | 逐个调用 `init(Runtime&)`；成功后注册通知监听 | 1，进入步骤 13 |
+| 8 | 组合部署逐个调用 `Node::Create`；独立运行直接使用传入的 Node。将全部实例的 `NodeInfo` 登记到 Context | 2，进入步骤 13 |
+| 9 | 逐个调用 `init(Runtime&)` | 1，进入步骤 13 |
 | 10 | ParameterManager 检查参数覆盖值并保存快照 | 4，进入步骤 13 |
 | 11 | 逐个 `start()`，全部成功后对未创建的配置线程记 WARN | 5，进入步骤 13 |
 | 12 | 等待关闭请求（信号或 `requestShutdown`） | — |
@@ -82,13 +82,13 @@ class Runtime {
 | 14 | 逆序关闭 Monitor、ParameterManager、Tracer | — |
 | 15 | 停止 Runtime 内部线程 | — |
 | 16 | 关闭 Logger（刷盘） | — |
-| 17 | 写 Session 结束状态（[SessionManager · session.json 与结束状态](session-manager.md#4-sessionjson-与结束状态)），释放锁并恢复调用线程原有信号掩码 | — |
+| 17 | 释放 Session 锁和已获取的进程锁，恢复调用线程原有信号掩码 | — |
 
 ## 3. 关闭顺序
 
 步骤 13 由 Runtime 统一驱动。各轮按创建顺序的逆序遍历，**全部 stop 完成后才开始任何 join**。
 
-1. 关闭 Node 通知入口并等待在途回调结束，禁止新建业务线程。
+1. 禁止新建业务线程。Context 停止接受新监听和新回调，等待在途回调结束。
 2. 对进入过 `start()` 的 Node 置 `kStopping`，请求其受管线程停止并调用 `stop()`。
 3. 对同一批 Node 调用 `join()`，ThreadManager 兜底等待尚未回收的受管线程，完成后置 `kJoined`。
 4. 对全部初始化成功的 Node 调用 `fini()`。正常结束置 `kStopped`，失败保留错误记录。组合部署最后逆序析构自建实例，独立运行仅解除对外部实例的借用。
@@ -138,6 +138,5 @@ Node 可调用 `requestShutdown()` 请求正常退出，默认退出码为 0，�
 
 ## 6. 异常退出与恢复
 
-- 进程崩溃时：Log 外部库刷盘；`flock` 锁由内核自动释放；Session 的 `session.json` 保持 `"end_state": "running"`。
-- 下次启动的步骤 3 识别上次异常结束的 Session（[SessionManager · session.json 与结束状态](session-manager.md#4-sessionjson-与结束状态)），记 WARN 并将其标记为 `abnormal`。
+- 进程异常退出后，内核释放进程锁和 Session 锁。再次启动无需删除锁文件。
 - Framework 不做跨进程清理；共享内存等外部资源由持有它的 Node 在 `init(Runtime&)` 中自行处理残留。

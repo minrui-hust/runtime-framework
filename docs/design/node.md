@@ -12,7 +12,6 @@ class Node {  // 仅展示 Runtime 相关接口，省略基类
  public:
   Node(const std::string& name, const Config& cfg);
   virtual ~Node();
-  virtual void onContextChanged(const ContextChange&);
   virtual bool init(Runtime& runtime);
   virtual bool start();
   virtual bool stop();
@@ -33,7 +32,6 @@ class Node {  // 仅展示 Runtime 相关接口，省略基类
 | --- | --- |
 | `init(Runtime&)` | 将传入的 Runtime 地址保存到 `runtime_`，返回 `true` |
 | `start()`、`stop()`、`join()`、`fini()` | 不执行额外操作，返回 `true` |
-| `onContextChanged(change)` | 空操作 |
 
 **初始化约定**。托管和独立运行均由调用方提供 Runtime，每个实例只调用一次 `init(Runtime&)`。重写时，派生类须先调用直接基类的 `init(runtime)`，成功后再执行业务初始化，失败则返回 `false`。构造期间不可访问 Runtime。调用方保证 Runtime 的生命周期覆盖 Node。失败回滚见 [Runtime · 失败回滚与超时](runtime.md#4-失败回滚与超时)。
 
@@ -45,14 +43,6 @@ Node 访问 Runtime、创建线程及读写状态的辅助接口暂不规定。
 namespace dflow {
 enum class NodeState { kCreated, kInitializing, kInitialized, kStarting, kRunning,
                        kStopping, kJoined, kStopped, kInitFailed, kError };
-
-struct NodeInfo {
-  std::string name;
-  std::string type;
-  NodeState state;
-  int64_t state_since_ns;                    // 状态变更时间
-  std::string last_error;                    // 最近一次错误描述，无则为空
-};
 }  // namespace dflow
 ```
 
@@ -65,7 +55,6 @@ struct NodeInfo {
 | `stop()` | 已发出停止请求并唤醒等待者，不等待其他 Node 或线程退出 |
 | `join()` | Node 已等待自身工作线程退出，后续不再执行业务回调 |
 | `fini()` | 释放初始化资源 |
-| `onContextChanged(change)` | 在通知线程执行，不阻塞。超过告警阈值时记 WARN，阈值待定 |
 
 ## 3. 注册与实例化
 
@@ -80,13 +69,4 @@ struct NodeInfo {
 
 - 部署文件解析为 `dflow::Config`。Runtime 按实例名字典序调用 `Node::Create(name, type, cfg)`。取对象键作为 `name`，用 `Config` 字符串传递解析后的配置文件路径，省略 `config` 时传入 JSON `null`。
 - 构造函数仅保存实例名和配置路径。Node 在 `init(Runtime&)` 中读取、解析和校验业务配置。缺少必需配置或读取、解析、校验失败时返回 `false`。
-
-```cpp
-namespace dflow {
-struct NodeConfig {                          // 初始化后只读
-  std::string name;
-  std::string type;
-  std::optional<std::string> config_path;    // 解析后的业务配置文件路径
-};
-}  // namespace dflow
-```
+- 实例名、类型和配置路径统一记录在 [NodeInfo](context.md#2-静态信息与状态归属) 中。

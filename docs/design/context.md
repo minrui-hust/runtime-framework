@@ -4,33 +4,36 @@
 
 ## 1. 职责、接口与关键成员
 
-一次运行对应一个 Context。它是 Runtime 的数据成员，集中提供四类信息。
+Runtime 持有 Context。按 Spec S04.1，Context 提供三类属性。
 
-| 数据 | 写入方 | 读取方式 |
+| 属性类别 | 写入方 | 读取方式 |
 | --- | --- | --- |
-| ProcessInfo | Runtime 在启动时填充 | `ctx.GetProcessInfo()` 返回只读进程名、Runtime ID、构建版本等 |
-| SessionInfo | SessionManager 在会话创建成功后填充 | `ctx.session()` 返回只读 Session ID、运行目录、各输出目录及持久化目录 |
-| NodeInfo | Runtime 在接入 Node 和状态变化时更新 | `ctx.getAllNodeInfo()` 返回本次运行所有 Node 的线程安全快照，包含实例名、类型、状态、变化时间和最近错误 |
-| 动态状态 | 各状态的责任方 | 按类型读取最新值，按需接收变化通知 |
+| 进程公共静态属性 | Runtime 填充进程信息，SessionManager 填充 Session ID 和目录 | `ctx.getProcessInfo()` 返回只读的 `ProcessInfo` |
+| Node 实例静态属性 | Runtime 在首个 Node 初始化前登记全部实例 | `ctx.getNodeInfo(name)` 返回实例名、类型和配置路径的只读引用 |
+| 进程公共动态属性 | Node | 按 `key` 读取最新值，按需接收变化通知 |
 
-Context 维护动态状态的版本、写入者和待派发变化。Context 保存 Node 状态表，查询返回值不引用 Node 实例。Runtime 负责生命周期编排和状态更新，SessionManager 负责文件系统操作，ThreadManager 负责线程资源。
+`getNodeInfo(name)` 按实例名查找，名称不存在时抛出 `std::out_of_range`。登记完成后，实例信息不再修改，引用在 Context 销毁前有效。
+
+Context 维护每个 `key` 的状态值、类型和监听器列表。Runtime 负责生命周期编排和状态更新，SessionManager 负责文件系统操作，ThreadManager 负责线程资源。
 
 ```cpp
 namespace dflow {
 // 仅列出服务接口和体现职责、所有权的关键成员。
 class Context {
  public:
-  const ProcessInfo& GetProcessInfo() const;
-  const SessionInfo& session() const;
-  std::vector<NodeInfo> getAllNodeInfo() const;
-  template<class T> T Get() const;
-  template<class T> bool Set(std::string_view owner, T value);
+  const ProcessInfo& getProcessInfo() const;
+  const NodeInfo& getNodeInfo(const std::string& name) const;
+  using ListenerId = std::uint64_t;
+  template<class T> T get(std::string_view key) const;
+  template<class T> bool set(std::string_view key, T value);
+  template<class T>
+  ListenerId listen(std::string_view key, std::function<void(const T&)> callback);
+  bool unlisten(ListenerId id);
 
  private:
   ProcessInfo process_info_;
-  SessionInfo session_info_;
-  std::vector<NodeInfo> node_infos_;
-  // 动态状态和订阅的存储结构暂不规定。
+  std::map<std::string, NodeInfo> node_infos_;
+  // 动态状态和监听器的存储结构暂不规定。
 };
 }  // namespace dflow
 ```
@@ -39,6 +42,12 @@ class Context {
 
 ```cpp
 namespace dflow {
+struct NodeInfo {
+  std::string name;
+  std::string type;
+  std::optional<std::string> config_path;    // 未提供配置文件时为空
+};
+
 enum class RunMode { kDev, kStrict };
 
 struct ProcessInfo {                         // 初始化后只读
@@ -49,9 +58,8 @@ struct ProcessInfo {                         // 初始化后只读
   pid_t pid;
   int64_t start_time_ns;                     // 启动时间
   std::map<std::string, std::string> extra;  // 扩展元数据，新增字段优先放此处
-};
 
-struct SessionInfo {                         // 由 SessionManager 填充，发布后只读
+  // SessionManager 在启动时填充以下字段
   std::string session_id;                    // 等于 Session 目录名
   std::filesystem::path process_dir;         // <session.directory>/<name>
   std::filesystem::path session_dir;         // <process_dir>/<session_id>
@@ -65,40 +73,37 @@ struct SessionInfo {                         // 由 SessionManager 填充，发�
 }  // namespace dflow
 ```
 
-线程归属与动态状态写入者均使用 Node 实例身份。
-
-Runtime 在 Node 初始化成功后向 Context 登记回调，停止前注销并等待在途调用结束。Monitor 需要录制联动时单独订阅，关闭前解除订阅。
-
 ## 3. 动态状态类型
 
+`key` 在当前 Context 内唯一标识一个变量，`T` 指定值的类型。同一类型可以对应多个独立变量，无需按类型注册。
+
 ```cpp
-struct RecordingState {
-  enum class Value { kIdle, kActive };
-  Value value = Value::kIdle;
-};
-RTF_CONTEXT_STATE(RecordingState, "recording_state");  // 必须在全局命名空间、头文件中声明
+ctx.set("vehicle_speed", 12.5);
+ctx.set("target_speed", 15.0);
+auto speed = ctx.get<double>("vehicle_speed");
 ```
 
-- `RTF_CONTEXT_STATE(T, name)` 特化 `dflow::ContextStateTraits<T>`，提供唯一字符串名。未声明的类型调用 `Get/Set` 编译失败（`static_assert`）。
-- `T` 必须可默认构造、可拷贝。建议为小型值类型（≤ 数百字节）。
-- 两个不同 C++ 类型使用同一 name：首次访问时检测（`std::type_index` 不一致），记 FATAL 并 `requestShutdown(5, reason)`。
-- 约定状态类型（如 `RecordingState`）放在独立的约定头文件 `dflow/states/*.h`，Core 不引用任何具体状态类型。
+- 首次成功的 `set<T>` 或 `listen<T>` 将 `key` 绑定到类型 `T`，直到 Context 销毁。类型冲突时记 FATAL 并调用 `requestShutdown(5, reason)`。读取返回 `T{}`，写入返回 `false`，监听返回无效 ID `0`，原状态不变。
+- `T` 必须可默认构造、可拷贝。建议使用小型值类型。业务自定义类型由读写双方约定，Core 无需引用具体类型。
 
 ## 4. 状态读写
 
-| 操作 | 行为 |
-| --- | --- |
-| `Get<T>()` | 读锁下拷贝返回当前值；从未 `Set` 过则返回 `T{}`。线程安全。 |
-| `Set<T>(owner, v)` | 写锁下存储新值（`shared_ptr<const T>`），版本号 +1，将 name 加入待派发集合，唤醒派发线程，**立即返回**。不比较新旧值，每次 `Set` 均产生通知。 |
-| 责任方校验 | 某状态首次被 `Set` 时，调用方实例名记为责任方。之后其他身份 `Set` 返回 `false`、不修改值、记 ERROR。 |
+- `get<T>(key)` 在线程安全的前提下返回当前值的副本。未写入时返回 `T{}`，读取不会创建变量。
+- `set<T>(key, value)` 在锁内更新值并取得该键的监听器快照，释放锁后同步执行回调，完成后返回 `true`。每次成功写入都触发回调，即使值未变化。
+- Context 保存键名副本。每次写入独立保留本次回调所需的值，直到该轮回调结束。
 
 ## 5. 变化通知
 
-- 每个 `Context` 一个派发线程 `rtf.notify`（受管线程，归属 `shared/runtime`）。
-- 派发循环：等待唤醒 → 加锁取走待派发集合（多次 `Set` 自然合并）→ 解锁 → 构造 `ContextChange` → 按监听注册顺序依次调用 `onContextChanged`（在锁外）。
-- `ContextChange` 接口：`template<class T> bool Contains() const;`、`const std::vector<std::string>& Names() const;`。不携带值，接收方用 `Get<T>()` 读最新值。
-- 监听集合：两种模式下 Runtime 在 `init(Runtime&)` 成功后注册、[Runtime · 关闭顺序](runtime.md#3-关闭顺序) 第 1 步注销；故仅 `Initialized`/`Starting`/`Running` 状态的 Node 收到通知。注册前发生的变化不补发。
-- 注销：标记失效；若派发线程正在执行该监听回调，调用方等待其返回。若在派发线程自身内注销（回调中），不等待。
-- 回调抛异常：捕获，Node 置 `kError`，`requestShutdown(5, reason)`；继续派发给其余监听者。
-- 回调中允许调用 `Set`（产生下一轮通知）。
-- 关闭：[Runtime · 启动与运行流程](runtime.md#2-启动与运行流程) 的步骤 15 停止派发线程，丢弃未派发的变化。
+```cpp
+auto id = ctx.listen<bool>("recording", [this](bool active) {
+    updateRecordingState(active);
+});
+ctx.set("recording", true);  // 回调在当前线程执行
+ctx.unlisten(id);
+```
+
+- `listen<T>` 只监听指定的 `key`，返回当前 Context 内唯一的非零 ID。注册时不回放已有值。空回调返回 `0`。
+- 同一次 `set` 按注册顺序调用仍有效的监听器，传入本次写入的值。引用仅在回调期间有效。不同线程的写入可并发调用同一监听器，不保证跨线程回调顺序。
+- 回调应保持轻量。回调内可读取状态或写入其他键，避免循环触发。回调抛异常时记录错误、请求关闭，并继续调用其余监听器。
+- `unlisten(id)` 使该监听器立即失效，尚未开始的回调跳过。无效或已注销的 ID 返回 `false`。成功注销返回 `true`。在回调外注销时，等待该监听器正在执行的回调结束。在 Context 回调内注销时只标记失效，避免互相等待。
+- Node 自行保存 ID，在释放回调依赖的资源前从回调外注销。若在回调内注销，调用方须另行保证对象存活至所有在途调用结束。Runtime 在 [关闭流程](runtime.md#3-关闭顺序) 开始时停止接受新监听和新回调，并等待在途回调结束。

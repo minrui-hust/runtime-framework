@@ -9,7 +9,7 @@ Tracer 配置进程共享的采集后端、信号过滤和本地输出，业务�
 | 项 | 规定 |
 | --- | --- |
 | 初始化时机 | 步骤 7，Log 之后、Node 之前；关闭在所有 Node 完成清理后 |
-| 输出目录 | 默认本地 Sink 写入 `ctx.session().trace_dir` |
+| 输出目录 | 默认本地 Sink 写入 `ctx.getProcessInfo().trace_dir` |
 | 采集控制 | 启动时按 `trace.include` / `trace.exclude`（信号名前缀，`*` 表示全部）设置；exclude 优先。运行期控制与信号查询使用外部库接口 |
 | Sink 扩展 | ext 通过外部库接口追加/替换/关闭 Sink |
 | Node 用法 | 直接使用外部库原生接口 |
