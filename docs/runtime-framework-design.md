@@ -251,6 +251,7 @@ flowchart TD
 | [ParameterManager](design/parameter-manager.md) | [职责与接口](design/parameter-manager.md#1-职责与接口)、[加载与关闭](design/parameter-manager.md#2-加载与关闭)、[运行期管理](design/parameter-manager.md#3-运行期管理)、[集成验证](design/parameter-manager.md#4-集成验证) |
 | [Logger](design/logger.md) | [职责与运行约定](design/logger.md#1-职责与运行约定)、[外部库验收要求](design/logger.md#2-外部库验收要求) |
 | [Tracer](design/tracer.md) | [职责与运行约定](design/tracer.md#1-职责与运行约定)、[Node 接入](design/tracer.md#2-node-接入)、[集成验收](design/tracer.md#3-集成验收) |
+| [Linux Param 库](design/linux-param.md) | [Linux 化改造](design/linux-param.md#1-linux-化改造)、[类与接口](design/linux-param.md#2-类与接口)、[校验与更新](design/linux-param.md#3-校验与更新)、[并发与生命周期](design/linux-param.md#4-并发与生命周期)、[缺陷修复与回归测试](design/linux-param.md#5-缺陷修复与回归测试) |
 | [Linux Trace 库](design/linux-trace.md) | [对外接口](design/linux-trace.md#1-对外接口)、[启动配置](design/linux-trace.md#14-启动配置)、[总体设计](design/linux-trace.md#2-总体设计)、[详细设计](design/linux-trace.md#3-详细设计)、[工程文件组织](design/linux-trace.md#4-工程文件组织) |
 | [Monitor](design/monitor.md) | [职责与运行约定](design/monitor.md#1-职责与运行约定)、[外部库验收要求](design/monitor.md#2-外部库验收要求) |
 
@@ -396,6 +397,6 @@ dflow 在单个进程中运行一个或多个 Node。部署人员通过 JSON 选
 | 配置 | JSON，复用现有 `dflow::Config`（`nlohmann::json`），见 [CFG（JSON 配置）](#13-cfgjson-配置) |
 | Log | 外部进程级日志库（基于 g3log），集成见 [Logger](design/logger.md) |
 | Trace | 进程级 [Linux Trace 库](design/linux-trace.md)，集成见 [Tracer](design/tracer.md) |
-| Parameter | 外部参数库，集成见 [ParameterManager](design/parameter-manager.md) |
+| Parameter | [Linux Param 库](design/linux-param.md)，集成见 [ParameterManager](design/parameter-manager.md) |
 | Monitor | 外部独立 Monitor 库，集成见 [Monitor](design/monitor.md) |
 | 命名空间 | `dflow`（外部基础库各自保留原命名空间） |
