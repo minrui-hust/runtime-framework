@@ -36,7 +36,7 @@ Runtime 保证初始化和关闭不与 `TRACE()` 并发。正常退出和启动�
 ## 2. Node 接入
 
 - 同一信号只由一个线程采集。多个实例可在同一调用点传入各自的信号名。名称存储须在线程退出前保持有效且不变，详见[使用约束](linux-trace.md#使用约束)。多个 Node 或线程需要分别采集同类数据时，使用不同的信号名，例如 `front/imu_acc` 和 `rear/imu_acc`。
-- Node 和 Module 直接使用库的[业务采集接口](linux-trace.md#11-业务采集接口)。自定义类型按[数据快照与类型擦除](linux-trace.md#34-数据快照与类型擦除)提供转换，已有 JSON 转换的 `dflow::Data` 派生类可复用现有适配。
+- Node 和 Module 直接使用库的[业务采集接口](linux-trace.md#11-业务采集接口)。自定义类型（含 `dflow::Data` 派生类）须提供可独立保存的[数据快照](linux-trace.md#34-数据快照与类型擦除)，并实现 MessagePack 的 `serialize` 或 `save`。仅提供 JSON 转换无法通过编译。
 - [业务共享库](node.md)保留到进程退出，确保 Node 销毁后，队列中快照的序列化函数和析构函数仍然有效。
 
 ### 依赖 Node 的输出

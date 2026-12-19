@@ -49,7 +49,7 @@ void serialize(Archive& ar, Position& p) {
 | `std::pair`、`std::tuple` | 按元素顺序编码为数组，空元组写成空数组 |
 | `std::map`、`std::unordered_map` | `std::string` 键写成 map，其他键沿用键值对数组 `[[key, value], …]`，兼容现有 JSON 解码器。无序容器不保证输出顺序 |
 
-其他容器由业务侧按需提供适配。采集数据只使用 MessagePack。仅提供 `to_json` 或 `adl_serializer` 的类型无法通过编译，业务侧需自行实现 `serialize` 或 `save`。直接编码的 `double` 保持 64 位，已有解码器按字段读取，不能依赖字段顺序或浮点压缩后的字节数。
+STL 数组或映射的元素数超过 `UINT32_MAX` 时，编码器在写入容器头前拒绝该记录，保留同批其他记录，`dropped` 加一。其他容器由业务侧按需提供适配。采集数据只使用 MessagePack。仅提供 `to_json` 或 `adl_serializer` 的类型无法通过编译，业务侧需自行实现 `serialize` 或 `save`。直接编码的 `double` 保持 64 位，已有解码器按字段读取，不能依赖字段顺序或浮点压缩后的字节数。
 
 ### 1.2 Tracer 管理接口
 
@@ -190,7 +190,11 @@ class ISink {
 #include <trace/sinks/file_sink.h>
 
 struct Position { double x, y, z; };
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_ONLY_SERIALIZE(Position, x, y, z)
+
+template<class Archive>
+void serialize(Archive& ar, Position& p) {
+    ar.map(msgpack::kv("x", p.x), msgpack::kv("y", p.y), msgpack::kv("z", p.z));
+}
 
 // cfg 已通过部署 Schema 校验，按值传入以便取出 FileSink 配置。
 int run(nlohmann::json cfg) try {
@@ -651,7 +655,7 @@ private:
 
 **后台消费流程**
 
-1. 每轮先检查非空批次的单调时钟截止时间，已到期则分发，再调用 `pop(event)`。返回 `Empty` 时保留未到期批次，休眠 100 μs 后重新检查。返回 `Closed` 时分发尾批并退出。连续有数据时不休眠。
+1. 每轮先检查非空批次的单调时钟截止时间，已到期则分发，再调用 `pop(event)`。返回 `Empty` 时保留未到期批次，休眠 1 ms 后重新检查。返回 `Closed` 时分发尾批并退出。连续有数据时不休眠。
 2. 返回 `Success` 时按事件类型分派。
    - `Record` 出队时若没有 Sink，直接丢弃该条记录并将 `dropped_` 加一，跳过序列化和组批。否则按需创建批次并调用 `batch->append(record)`。该方法内部调用 `record.data->pack(*this)` 编码 `data` 字段。追加完成后即可释放快照。
    - `SinkOperation` 交给[Sink 管理](#32-sink-管理)处理。先分发当前非空批次，再根据 `AddSink` 或 `RemoveSink` 更新分发集合并通知调用方。

@@ -12,7 +12,7 @@
 | WP6 | `Context`、动态状态、同步监听 | [Context](design/context.md) | WP4、WP5 | 按实例名查询的只读引用在 Context 销毁前有效，未知实例名抛出 `std::out_of_range`；同类型不同键互不影响；验证调用线程、回调顺序和并发写入；回调外注销等待在途调用，回调内注销不死锁；TSan 无告警 |
 | WP7 | `Runtime`、生命周期、信号、看门狗、退出码、`dflow_main` | [Runtime](design/runtime.md) | WP2–WP6 | 仅构造无目录和线程副作用；两个入口初始化失败均回滚并返回对应退出码；第二个工作线程创建失败时，Node 停止并回收第一个线程，Runtime 有序退出并返回 5；工作线程请求退出不阻塞，run 返回前托管 Node 已销毁；逆序关闭；超时 `_exit(6)`；二次信号；启动中途收到信号 |
 | WP8 | Log 集成 | [Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[Logger](design/logger.md) | WP6 | 启动/退出阶段日志不丢；标签与 TID 正确；运行期改等级立即生效；按大小分文件，旧日志完整保留至所属 Session 被清理 |
-| WP9 | Linux Trace 库与集成 | [Linux Trace 库](design/linux-trace.md)、[Tracer](design/tracer.md) | WP6 | 验证名单筛选、按信号名限频、两级队列容量与批次阈值；验证快照独立性及后台 MessagePack 直接编码与 JSON 兼容路径；本地输出位于 `trace/`；验证启动前添加 Sink、运行中增删、慢 Sink 隔离、分路统计和两级队列排空 |
+| WP9 | Linux Trace 库与集成 | [Linux Trace 库](design/linux-trace.md)、[Tracer](design/tracer.md) | WP6 | 验证名单筛选、按信号名限频、两级队列容量与批次阈值；验证快照独立性、后台 MessagePack 直接编码、仅有 JSON 转换的类型编译失败及超限容器的单条回滚；本地输出位于 `trace/`；验证启动前添加 Sink 时先查重再创建 Worker、运行中增删、慢 Sink 隔离、分路统计和两级队列排空 |
 | WP10 | ParameterManager 集成 | [ParameterManager](design/parameter-manager.md) | WP6 | 两种入口均在 Node 初始化前挂载实例参数包，全部注册后统一加载，验证活动文件存在时忽略默认文件、缺失时复制初始化、两者均缺失时使用代码默认值；非法生效值导致 `load()` 失败，未调用任何 `start()`，退出码 4；未知键 WARN；快照文件内容正确；通过 `runtime.parameters()` 查询和修改，显式保存只原子替换活动文件，损坏的活动文件不得自动覆盖；重名挂载不覆盖，部分失败及正常退出均在 Node 销毁前清理本次挂载 |
 | WP11 | Monitor 集成 | [Monitor](design/monitor.md) | WP6 | 输出位于 `monitor/`；线程元数据归因与 `node.state` 上报正常；启用漂移检测时验证 `thread.anomaly` 上报与恢复；`detail_on_recording` 联动；刷盘关闭正常 |
 | WP12 | 独立运行与端到端集成测试 | [独立运行](runtime-framework-design.md#112-独立运行) | WP7–WP11 | 借用实例无须注册，返回后由调用者销毁；两种模式下，未重写生命周期接口的 Node 五阶段均返回 true；多层派生类逐级初始化后可访问同一 Runtime；示例配置在 dev/strict 模式均可运行 |
