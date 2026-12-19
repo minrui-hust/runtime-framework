@@ -90,12 +90,110 @@
       "type": "object"
     },
     "trace": {
-      "description": "信号采集配置预留，具体字段待定。",
-      "type": "object"
+      "description": "Linux Trace 启动配置。省略时默认全采，不限制采集间隔。",
+      "type": "object",
+      "properties": {
+        "enable": {
+          "description": "全局采集开关。关闭时保留名单和间隔配置，不启动采集线程。",
+          "type": "boolean",
+          "default": true
+        },
+        "include": {
+          "description": "区分大小写，按完整名称匹配。空数组允许全部信号，非空时只允许列出的信号。",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "exclude": {
+          "description": "排除指定信号。按完整名称匹配，同时命中 include 和 exclude 时排除。",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "default": []
+        },
+        "items": {
+          "description": "按信号名称设置最小采集间隔，不改变采集范围。",
+          "type": "object",
+          "default": {},
+          "propertyNames": {
+            "minLength": 1
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "interval_ms": {
+                "description": "该信号的最小采集间隔（毫秒）。零表示不限频。",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9223372036854,
+                "default": 0
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "queue_capacity": {
+          "description": "第一级队列容量，单位为事件数。采集记录和 Sink 增删请求各占一个槽位。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 1024
+        },
+        "sink_queue_capacity": {
+          "description": "每个 Sink 独立的第二级队列容量，单位为批次。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 128
+        },
+        "batch_size": {
+          "description": "每批最多容纳的记录条数。达到上限即分发。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 16
+        },
+        "max_file_size_mib": {
+          "description": "本地 FileSink 的单卷大小上限（MiB）。不拆分批次，超出上限的单个批次独占一卷。仅用于构造 FileSink。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 17592186044415,
+          "default": 512
+        },
+        "batch_timeout_ms": {
+          "description": "从批次第一条记录开始计算的组批等待时间（毫秒）。到期即分发非空批次。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "default": 10
+        }
+      },
+      "additionalProperties": false
     },
     "parameter": {
-      "description": "参数管理配置预留，具体字段待定。",
-      "type": "object"
+      "description": "进程参数文件配置。省略或留空时使用代码声明的默认值。相对路径以部署 JSON 所在目录为基准。",
+      "type": "object",
+      "properties": {
+        "default_param_file": {
+          "description": "只读的默认参数 JSON 文件。仅在活动文件不存在时复制到活动路径。配置此项时须指定 active_param_file。",
+          "type": "string",
+          "minLength": 1
+        },
+        "active_param_file": {
+          "description": "实际加载和显式保存的参数 JSON 文件。已存在时只加载此文件。两个文件都不存在时使用代码默认值。",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "dependentRequired": {
+        "default_param_file": ["active_param_file"]
+      },
+      "additionalProperties": false
     },
     "monitor": {
       "description": "监控配置预留，具体字段待定。",

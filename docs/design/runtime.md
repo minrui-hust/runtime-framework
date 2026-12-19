@@ -4,7 +4,7 @@
 
 ## 1. 职责、接口与关键成员
 
-Runtime 只公开两个组件访问入口。业务通过 `context()` 获取进程信息、目录、Node 静态信息及共享动态状态，通过 `threads()` 使用线程服务。SessionManager、ParameterManager、Logger、Tracer 和 Monitor 由 Runtime 内部持有。业务直接调用外部日志、参数、Trace 和监控库的原生接口。
+Runtime 通过 `context()` 提供进程信息、目录、Node 静态信息及共享动态状态，通过 `threads()` 提供线程服务。上层扩展通过 `parameters()` 查询、修改和保存参数。业务 Node 和 Module 直接使用 param 库声明和读取参数。
 
 ```cpp
 namespace dflow {
@@ -19,6 +19,7 @@ class Runtime {
 
   Context& context();
   ThreadManager& threads();
+  ParameterManager& parameters();
   void requestShutdown(int code = 0, const std::string& reason = {});
 
  private:
@@ -60,7 +61,7 @@ class Runtime {
 
 ## 2. 启动与运行流程
 
-组合部署按实例名字典序升序创建 Node，不依赖 JSON 键的书写顺序。按创建顺序逐个 `init(Runtime&)`，全部成功且基础库准备完成后再按相同顺序逐个 `start()`。每阶段之间检查关闭请求。v1 不声明 Node 依赖图。
+组合部署按实例名字典序升序创建 Node，不依赖 JSON 键的书写顺序。按创建顺序逐个 `init(Runtime&)`，全部成功后统一加载参数，加载成功后再按相同顺序逐个 `start()`。每阶段之间检查关闭请求。v1 不声明 Node 依赖图。
 
 **运行阶段边界**。步骤 1 仅用于 CLI 入口。两个 `run` 重载均执行步骤 2–17，完成清理后才返回。独立运行跳过部署列表校验和工厂创建，差异见 [独立运行](../runtime-framework-design.md#112-独立运行)。
 
@@ -72,14 +73,14 @@ class Runtime {
 | 4 | Runtime 补齐 `ProcessInfo` 的进程字段并将其设为只读，初始化动态状态，调用 `thread_manager_.init(config_)` | stderr，3 |
 | 5 | 初始化 Logger | stderr，4 |
 | 6 | 启动信号线程和看门狗，启用线程表定期刷新 | 4 |
-| 7 | 依次初始化 Tracer、ParameterManager、Monitor | 4，回滚已初始化组件 |
-| 8 | 组合部署逐个调用 `Node::Create`；独立运行直接使用传入的 Node。将全部实例的 `NodeInfo` 登记到 Context | 2，进入步骤 13 |
-| 9 | 逐个调用 `init(Runtime&)` | 1，进入步骤 13 |
-| 10 | ParameterManager 检查参数覆盖值并保存快照 | 4，进入步骤 13 |
+| 7 | 初始化 Tracer，调用 `parameter_manager_.init(config_)` 解析默认和活动参数文件路径，再初始化 Monitor | 4，回滚已初始化组件 |
+| 8 | 组合部署逐个调用 `Node::Create`；独立运行直接使用传入的 Node。登记全部实例的 `NodeInfo`，再逐个调用 `parameter_manager_.mount(name, node.params())` | 2，进入步骤 13 |
+| 9 | 逐个调用 Node 的 `init(Runtime&)`，完成参数声明和 Module 子包挂载 | 1，进入步骤 13 |
+| 10 | 调用一次 [ParameterManager](parameter-manager.md#2-加载与关闭) 的 `load()`，按[参数文件规则](parameter-manager.md#21-参数文件)初始化并加载活动参数，检查未使用项并写入启动快照 | 4，进入步骤 13 |
 | 11 | 逐个 `start()`，全部成功后对未创建的配置线程记 WARN | 5，进入步骤 13 |
 | 12 | 等待关闭请求（信号或 `requestShutdown`） | — |
-| 13 | 按阶段记录分轮执行 stop、join、fini，仅销毁 Runtime 自建的 Node | — |
-| 14 | 逆序关闭 Monitor、ParameterManager、Tracer | — |
+| 13 | 按阶段记录执行 stop、join，统一清理参数挂载，再执行 fini 并销毁托管 Node | — |
+| 14 | 关闭 Monitor，确认所有 `TRACE()` 调用已结束且不会再发起采集，再关闭 Tracer | — |
 | 15 | 停止线程表刷新并等待在途刷新完成，停止并等待信号线程和看门狗退出 | — |
 | 16 | 关闭 Logger（刷盘） | — |
 | 17 | 调用 `thread_manager_.fini()` 清理线程管理资源，再调用 `session_manager_.fini()` 释放进程锁，恢复调用线程原有信号掩码 | — |
@@ -88,16 +89,17 @@ class Runtime {
 
 步骤 13 由 Runtime 统一驱动。各轮按创建顺序的逆序遍历，**全部 stop 完成后才开始任何 join**。
 
-1. 禁止新建业务线程。Context 停止接受新监听和新回调，等待在途回调结束。
+1. 禁止新建业务线程。ext 停止接收参数管理请求并等待在途调用结束。Context 停止接受新监听和新回调，等待在途回调结束。
 2. 对进入过 `start()` 的 Node 置 `kStopping`，调用其 `stop()`，由 Node 通知工作线程退出并唤醒等待者。
 3. 对同一批 Node 调用 `join()`，由各 Node 回收自己持有的线程，完成后置 `kJoined`。
-4. 对全部初始化成功的 Node 调用 `fini()`。正常结束置 `kStopped`，失败保留错误记录。组合部署最后逆序析构自建实例，独立运行仅解除对外部实例的借用。
+4. 调用 `parameter_manager_.fini()`，清除本次运行成功挂载的全部 Node 参数包。独立运行也执行此步骤。
+5. 对全部初始化成功的 Node 调用 `fini()`。正常结束置 `kStopped`，失败保留错误记录。组合部署最后逆序析构自建实例，独立运行仅解除对外部实例的借用。
 
 ## 4. 失败回滚与超时
 
 初始化失败的组件负责释放自身已申请的资源，Runtime 逆序关闭此前已完成初始化的组件。
 
-- **环境初始化失败**。步骤 2–7 失败时，跳过 Node 生命周期，按步骤 14–17 逆序清理已完成的部分。只释放实际获取的资源，恢复原信号掩码，返回对应退出码。
+- **环境初始化失败**。步骤 2–7 失败时，跳过 Node 生命周期，按步骤 14–17 逆序清理已完成的部分。若 ParameterManager 已初始化，回滚时调用一次 `fini()`。只释放实际获取的资源，恢复原信号掩码，返回对应退出码。
 - **提前关闭**。初始化期间收到关闭请求时，当前步骤结束后停止启动，按阶段记录执行清理。
 - **Node 运行失败**。步骤 8–12 失败时，按步骤 13 回滚，再执行步骤 14–17。无论正常退出还是可恢复的失败，两个入口均在返回前停止内部线程并释放已获取的锁。
 
@@ -105,8 +107,9 @@ class Runtime {
 
 | 中断点 | 处理 |
 | --- | --- |
-| 构造失败 | 逆序析构已构造实例，不调用业务生命周期接口 |
+| 构造或参数包挂载失败 | 跳过全部 Node 生命周期接口。执行步骤 13 的参数清理后逆序销毁托管实例，退出码 2 |
 | `init(Runtime&)` 返回 false 或抛异常 | 标记 `kInitFailed`，失败实例自行回滚部分资源，已成功实例仅调用 `fini()` |
+| `parameter_manager_.load()` 失败 | 跳过所有 Node 的 `start()`，逆序执行 `fini()` 并清理组件，退出码 4 |
 | `start()` 返回 false 或抛异常 | 包括 `createThread()` 抛出的异常。记录错误，以退出码 `5` 进入步骤 13。失败实例与已启动实例一同执行 stop、join，回收已成功创建的线程。全部初始化成功的实例执行 fini |
 | 回调或线程函数抛异常 | 在调用边界捕获，记录实例及阶段，请求关闭（退出码 5） |
 | 清理阶段返回 false 或抛异常 | 记录错误并继续其他实例的清理。无法确认线程已退出时禁止释放其依赖对象，按致命故障退出 |
@@ -128,7 +131,7 @@ Node 可调用 `requestShutdown()` 请求正常退出，默认退出码为 0，�
 | 1 | Node `init(Runtime&)` 失败 |
 | 2 | CLI / 配置 / 业务库加载 / 注册错误 |
 | 3 | Session 或进程锁错误 |
-| 4 | 基础库组件初始化失败 |
+| 4 | 基础库组件初始化或参数加载失败 |
 | 5 | 启动失败或运行期致命错误（未捕获异常、动态状态类型名冲突） |
 | ≥ 10 | `requestShutdown(code, reason)` 传入的业务自定义码 |
 | 6 | 生命周期调用超时（看门狗） |

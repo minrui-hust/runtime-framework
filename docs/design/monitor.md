@@ -8,7 +8,7 @@ Monitor 将 Node 和线程快照接入外部监控库，按配置采集运行指
 
 | 项 | 规定 |
 | --- | --- |
-| 初始化时机 | 步骤 7，Log/Trace/Parameter 之后、Node 之前；关闭在所有 Node 完成清理之后、Parameter/Trace/Log 之前 |
+| 初始化时机 | 步骤 7，Log/Trace/Parameter 之后、Node 之前；关闭在所有 Node 完成清理之后、Trace/Log 之前 |
 | 输出目录 | 默认本地 Sink 写入 `ctx.getProcessInfo().monitor_dir` |
 | Runtime 元数据注入 | Runtime 初始化 Monitor 时提供两个内部查询回调，分别返回 Node 运行状态快照（实例名、类型、生命周期状态、变化时间和最近错误）和 ThreadManager 的线程快照。Monitor 向外部库提供按 TID 查询归属、逻辑名称和调度属性的回调，并注册 `RuntimeCollector`，按 Node 状态变化上报 `node.state`。关闭时注销采集器和回调，等待在途查询完成。 |
 | 线程异常（可选） | Monitor 或上层 Node 按需分析线程快照。检测漂移时，仅比较存活线程已成功配置且有实际读数的字段。Monitor 可在异常出现或恢复时上报 `thread.anomaly`。未匹配本身不视为异常。 |

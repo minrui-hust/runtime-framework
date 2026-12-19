@@ -88,7 +88,9 @@ dflow --version                   # 查看构建版本
 
 线程配置统一放在 `thread` 下。`framework` 配置框架线程，`nodes` 配置业务线程，`external` 配置外部线程规则。Schema 校验结构和名称格式，启动和 `--check` 还须校验 `thread.nodes` 的每个键均存在于顶层 `nodes`，遇到未知实例时报出配置路径并返回 2。
 
-下例中的 `{}` 表示占位，实际部署时可省略这些可选字段。[组件设计](#3-组件设计索引)中的线程调度属性、参数、日志、采集和监控配置项均为设计草案，字段和默认值待对应组件评审后再纳入 Schema。
+`parameter.active_param_file` 指定加载和保存的活动文件。仅在活动文件不存在时，才从只读的 `parameter.default_param_file` 复制初始化。配置后者须同时指定前者，详见[参数文件](design/parameter-manager.md#21-参数文件)。
+
+下例中的 `{}` 表示占位，实际部署时可省略这些可选字段。[组件设计](#3-组件设计索引)中的线程调度属性、日志和监控配置项均为设计草案，字段和默认值待对应组件评审后再纳入 Schema。
 
 #### 1.3.2 配置示例
 
@@ -129,9 +131,22 @@ dflow --version                   # 查看构建版本
     },
     "external": []
   },
-  "parameter": {},
+  "parameter": {
+    "default_param_file": "./config/params.json",
+    "active_param_file": "/data/params.json"
+  },
   "log": {},
-  "trace": {},
+  "trace": {
+    "enable": true,
+    "items": {
+      "vehicle/speed": { "interval_ms": 100 }
+    },
+    "queue_capacity": 1024,
+    "sink_queue_capacity": 128,
+    "batch_size": 16,
+    "batch_timeout_ms": 10,
+    "max_file_size_mib": 512
+  },
   "monitor": {}
 }
 ```
@@ -150,8 +165,8 @@ dflow 在 `dflow` 命名空间提供进程级运行管理。Runtime 通过统一
 | `ThreadManager` | 线程创建、调度属性应用、外部线程扫描、快照查询 | 通过 Runtime 访问 |
 | `SessionManager` | Session 创建、锁、快照、软链接、轮转 | 内部 |
 | `Logger` | 配置外部日志库、输出目录和标签，退出时刷盘 | 内部 |
-| `Tracer` | 配置外部 Trace 库、信号筛选与输出，退出时停止采集 | 内部 |
-| `ParameterManager` | 组织参数加载、声明校验、运行期变更与持久化，保存生效参数快照 | 内部 |
+| `Tracer` | 按会话目录创建并添加 FileSink，初始化和关闭进程级 Trace 库 | 内部 |
+| `ParameterManager` | 组织参数加载、声明校验、运行期变更与持久化，保存生效参数快照 | 通过 `Runtime::parameters()` 访问 |
 | `Monitor` | 接入外部监控库，提供 Node 和线程元数据，管理采集启停 | 内部 |
 
 ### 2.2 类关系图
@@ -170,12 +185,15 @@ classDiagram
     Runtime *-- Monitor
     Runtime *-- "0..*" Node : 组合部署
     Node --> "1" Runtime : 初始化时注入
+    Node *-- "1" ParamPack : 持有实例参数包
+    ParamRoot --> "0..*" ParamPack : 按实例名引用
     Runtime --> "0..1" Node : 独立运行期间借用
     ThreadManager --> Context : 读取进程信息
     SessionManager --> Context : 写入会话信息
     Logger --> Context : 读取日志目录
     Tracer --> Context : 读取采集目录
-    ParameterManager --> Context : 读取快照和持久化目录
+    ParameterManager --> Context : 读取快照目录
+    ParameterManager ..> ParamRoot : 按需访问 param::Root 单例
     Monitor --> Context : 读取目录和动态状态
     Monitor ..> ThreadManager : 查询线程信息
 ```
@@ -230,9 +248,10 @@ flowchart TD
 | [Context](design/context.md) | [职责、接口与关键成员](design/context.md#1-职责接口与关键成员)、[静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[动态状态类型](design/context.md#3-动态状态类型)、[状态读写](design/context.md#4-状态读写)、[变化通知](design/context.md#5-变化通知) |
 | [SessionManager](design/session-manager.md) | [职责与目录布局](design/session-manager.md#1-职责与目录布局)、[创建流程](design/session-manager.md#2-创建流程)、[轮转](design/session-manager.md#3-轮转)、[独立运行](design/session-manager.md#4-独立运行) |
 | [ThreadManager](design/thread-manager.md) | [职责与数据结构](design/thread-manager.md#1-职责与数据结构)、[createThread](design/thread-manager.md#2-createthread)、[已有线程](design/thread-manager.md#3-已有线程) |
-| [ParameterManager](design/parameter-manager.md) | [职责与运行约定](design/parameter-manager.md#1-职责与运行约定)、[外部库验收要求](design/parameter-manager.md#2-外部库验收要求) |
+| [ParameterManager](design/parameter-manager.md) | [职责与接口](design/parameter-manager.md#1-职责与接口)、[加载与关闭](design/parameter-manager.md#2-加载与关闭)、[运行期管理](design/parameter-manager.md#3-运行期管理)、[集成验证](design/parameter-manager.md#4-集成验证) |
 | [Logger](design/logger.md) | [职责与运行约定](design/logger.md#1-职责与运行约定)、[外部库验收要求](design/logger.md#2-外部库验收要求) |
-| [Tracer](design/tracer.md) | [职责与运行约定](design/tracer.md#1-职责与运行约定)、[外部库验收要求](design/tracer.md#2-外部库验收要求) |
+| [Tracer](design/tracer.md) | [职责与运行约定](design/tracer.md#1-职责与运行约定)、[Node 接入](design/tracer.md#2-node-接入)、[集成验收](design/tracer.md#3-集成验收) |
+| [Linux Trace 库](design/linux-trace.md) | [对外接口](design/linux-trace.md#1-对外接口)、[启动配置](design/linux-trace.md#14-启动配置)、[总体设计](design/linux-trace.md#2-总体设计)、[详细设计](design/linux-trace.md#3-详细设计)、[工程文件组织](design/linux-trace.md#4-工程文件组织) |
 | [Monitor](design/monitor.md) | [职责与运行约定](design/monitor.md#1-职责与运行约定)、[外部库验收要求](design/monitor.md#2-外部库验收要求) |
 
 ## 4. 现有 dflow 的改造清单
@@ -241,7 +260,7 @@ flowchart TD
 
 | 改动位置 | 改造内容 |
 | --- | --- |
-| `node.h/.cpp` | 将原 Node 的根模块、执行器和工作线程实现迁到 FlowNode。通用 Node 保留 `(name, cfg)` 构造方式，实现 [Node · 职责与接口](design/node.md#1-职责与接口) 的运行服务入口和生命周期契约。普通 Node 无需 `top` 配置。 |
+| `node.h/.cpp` | 将原 Node 的根模块、执行器和工作线程实现迁到 FlowNode。通用 Node 持有 `param::ParamPack` 并通过 `params()` 返回引用，保留 `(name, cfg)` 构造方式，实现 [Node · 职责与接口](design/node.md#1-职责与接口) 的运行服务入口和生命周期契约。普通 Node 无需 `top` 配置。 |
 | `flow_node.h/.cpp` | 新增 `FlowNode : public Node`，重写全部五个生命周期接口，负责模块树和执行线程的启动、停止、等待及资源释放。在 `init(Runtime&)` 中读取自身的 JSON 配置文件，按文件中 `top` 的 `type/config` 创建根 Module 并配置、连接模块树。工作线程统一由 ThreadManager 创建。 |
 | 现有业务派生类 | 将 Node 派生类的 `init() override` 迁移到 `init(Runtime&) override`，先调用直接基类的初始化接口，例如 FlowNode 调用 `Node::init(runtime)`，其派生类调用 `FlowNode::init(runtime)`。依赖原数据流能力的类（如 `Ros2NodeV2`）改继承 FlowNode，同步修改基类构造和工作线程的启动、等待逻辑。 |
 
@@ -293,7 +312,7 @@ flowchart TD
 | D21 | 每次成功的 `set` 都触发监听回调 | 无需比较值是否相等 | 值相同不通知 | [Context](design/context.md) | 待确认 |
 | D22 | 在 `set` 调用线程中释放锁后按注册顺序同步执行回调 | 简化执行流程 | 专用线程异步派发 | [Context](design/context.md) | 已确认 |
 | D24 | 日志 Node 标签通过线程局部变量由 Framework 自动设置 | Node 零改动即可区分归属 | 每条日志手动带标签 | [Logger](design/logger.md) | 待确认 |
-| D25 | 参数命名空间固定为 `<node_name>.`；运行期变更回调在修改方线程同步执行；仅显式调用时持久化 | 同类型多实例不冲突；语义确定 | 自动持久化；回调异步派发 | [ParameterManager](design/parameter-manager.md) | 待确认 |
+| D25 | Node 参数包以实例名挂载到 Root；运行期变更回调在修改方线程同步执行；仅显式调用时持久化 | 同类型多实例不冲突；语义确定 | 自动持久化；回调异步派发 | [ParameterManager](design/parameter-manager.md) | 待确认 |
 | D26 | Monitor 通过线程元数据回调 + 自定义 `RuntimeCollector` 接入 Runtime 归因信息，录制状态联动由 `Monitor` 桥接 | 外部 Monitor 库零依赖 `dflow`，同时支持独立运行与进程内归因 | 外部监控库直接依赖 `dflow::Runtime` | [Monitor](design/monitor.md) | 待确认 |
 | D27 | `createThread` 在新线程内先应用调度属性再执行业务函数，成功返回由 Node 持有的 `std::thread`，失败跳过业务函数并抛异常 | 满足“业务代码执行前生效、失败终止启动” | 创建后由外部线程设置（存在竞态窗口） | [ThreadManager · createThread](design/thread-manager.md#2-createthread) | 已确认 |
 | D28 | ThreadManager 提供线程快照，Monitor 或上层 Node 按需检测异常 | 调度配置与告警策略分离 | ThreadManager 内置漂移检测和告警 | [ThreadManager · 线程快照](design/thread-manager.md#32-线程快照)、[Monitor](design/monitor.md) | 已确认 |
@@ -305,7 +324,7 @@ flowchart TD
 | D34 | Node 和 Module 分别继承 `EnableFactory<Node>` 和 `EnableFactory<Module>` | 复用工厂逻辑并隔离类型 | 共用注册表或另建专用工厂 | [调整注册与创建逻辑](#42-调整注册与创建逻辑) | 已确认 |
 | D35 | Context 集中保存进程和会话信息，基础库组件通过 `ctx.getProcessInfo()` 读取路径 | SessionManager 统一负责目录操作，使用方只读路径 | 各组件直接查询 SessionManager | [类关系图](#22-类关系图)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[ParameterManager](design/parameter-manager.md)、[Logger](design/logger.md)、[Tracer](design/tracer.md)、[Monitor](design/monitor.md) | 已确认 |
 | D36 | 构造仅保存配置和建立依赖，两个 run 重载管理环境及 Node 生命周期，析构兜底 | 统一运行流程，外部实例保留调用者所有权 | 公开多阶段接口或构造时启动服务 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[独立运行](#112-独立运行) | 已确认 |
-| D37 | Runtime 仅通过 context() 和 threads() 暴露组件，Context 按实例名提供只读 Node 信息，Runtime 保留 requestShutdown() | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
+| D37 | Runtime 通过 `context()`、`threads()` 和 `parameters()` 暴露组件，Context 按实例名提供只读 Node 信息，Runtime 保留 requestShutdown() | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
 | D38 | 一份部署文件对应一个进程，部署字段直接放在顶层，省略 name 时使用文件名去掉扩展名 | 简化常用配置 | 嵌套进程对象并强制填写进程名 | [组合部署](#111-组合部署)、[CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 | D39 | 部署 JSON 以 dflow.schema.json 定义结构与字段说明，运行时补充环境校验 | 编辑器、启动入口和 --check 共用配置约束 | 在文档和代码中重复维护字段表 | [CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 
@@ -376,7 +395,7 @@ dflow 在单个进程中运行一个或多个 Node。部署人员通过 JSON 选
 | 构建 | CMake ≥ 3.16 |
 | 配置 | JSON，复用现有 `dflow::Config`（`nlohmann::json`），见 [CFG（JSON 配置）](#13-cfgjson-配置) |
 | Log | 外部进程级日志库（基于 g3log），集成见 [Logger](design/logger.md) |
-| Trace | 外部进程级 Trace 库，集成见 [Tracer](design/tracer.md) |
+| Trace | 进程级 [Linux Trace 库](design/linux-trace.md)，集成见 [Tracer](design/tracer.md) |
 | Parameter | 外部参数库，集成见 [ParameterManager](design/parameter-manager.md) |
 | Monitor | 外部独立 Monitor 库，集成见 [Monitor](design/monitor.md) |
 | 命名空间 | `dflow`（外部基础库各自保留原命名空间） |

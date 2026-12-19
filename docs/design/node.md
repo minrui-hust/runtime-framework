@@ -12,6 +12,7 @@ class Node {  // 仅展示 Runtime 相关接口，省略基类
  public:
   Node(const std::string& name, const Config& cfg);
   virtual ~Node();
+  param::ParamPack& params();
   virtual bool init(Runtime& runtime);
   virtual bool start();
   virtual bool stop();
@@ -20,11 +21,16 @@ class Node {  // 仅展示 Runtime 相关接口，省略基类
 
  protected:
   Runtime* runtime_ = nullptr;  // 非拥有，由 Node::init 赋值
+
+ private:
+  param::ParamPack params_;
 };
 }  // namespace dflow
 
 #define REGISTER_NODE(Type)  // 见第 3 节
 ```
+
+每个 Node 实例持有自己的参数包，`params()` 返回该成员的引用，构造完成后即可访问。Runtime 在调用 `init()` 前通过 [ParameterManager](parameter-manager.md#2-加载与关闭) 挂载参数包。业务代码只操作本实例的 `params()`，自行组织 Module 子包。
 
 五个生命周期接口均为非纯虚函数。派生类按需重写，并满足 [生命周期与状态机](#2-生命周期与状态机) 的阶段要求。
 
@@ -50,8 +56,8 @@ enum class NodeState { kCreated, kInitializing, kInitialized, kStarting, kRunnin
 
 | 调用 | 成功返回时的保证 |
 | --- | --- |
-| `init(Runtime&)` | 资源和配置就绪，尚未启动业务线程 |
-| `start()` | 已启动业务，非阻塞返回。将每个返回的 `std::thread` 存入成员，创建异常向上传递 |
+| `init(Runtime&)` | 完成参数声明和所需的 Module 子包挂载，此时使用默认值，尚未启动业务线程 |
+| `start()` | 使用加载后的生效参数启动业务，非阻塞返回。将每个返回的 `std::thread` 存入成员，创建异常向上传递 |
 | `stop()` | 已发出停止请求并唤醒等待者，不等待其他 Node 或线程退出 |
 | `join()` | Node 已回收所有成功创建的工作线程，包括部分启动失败时已持有的线程，后续不再执行业务回调 |
 | `fini()` | 释放初始化资源 |
