@@ -226,7 +226,7 @@ int run(nlohmann::json cfg) try {
 
 Tracer 线程将记录逐条写入 MessagePack 缓冲区，分发前补齐数组头，再将编码后的 `Batch` 分发给各个 Sink。各 Sink 的工作线程共享这份只读数据，独立完成输出。
 
-沿用 Autoware `common::DataTracer` 的批量记录格式，采集频率统一按时间间隔控制。输出层参考 Middleware MCU Trace 的 `ISink`，将 ROS 发布和录包留给上层扩展。为使业务线程只承担筛选和快照开销，在出队后用 msgpack 直接编码业务数据。复用 MCU 的 msgpack 和 ETL 头文件，保留 Linux 的动态分配和线程模型。
+沿用 Autoware `common::DataTracer` 的批量记录格式，采集频率统一按时间间隔控制。输出层参考 Middleware MCU Trace 的 `ISink`，将 ROS 发布和录包留给上层扩展。为使业务线程只承担筛选和快照开销，在出队后用 msgpack 直接编码业务数据。基于 MCU 的 msgpack 实现，类型萃取和容器均使用 C++17 标准库。STL 适配统一放在 `msgpack/serialize.h`，定长类型共用 `serialize`，动态容器分别实现 `save/load`，`std::string_view` 仅支持写入。
 
 参考 g3log 的两级线程模型，框架为每个 Sink 管理独立的有界队列和工作线程。这样文件写入和 ROS 发布可以并行，任一路变慢时，另一路仍能接收新批次。
 
@@ -798,7 +798,7 @@ private:
 
 ## 4. 工程文件组织
 
-[独立仓库](https://github.com/minrui-hust/trace) 在 `thirdparty/` 中直接包含 msgpack、ETL 和 nlohmann/json 的头文件源码。头文件与实现文件同目录。Linux 版只支持一个平台，具体 Sink 直接放在 `trace/sinks/` 下。
+[独立仓库](https://github.com/minrui-hust/trace) 在 `thirdparty/` 中直接包含 msgpack 和 nlohmann/json 的头文件源码。头文件与实现文件同目录。Linux 版只支持一个平台，具体 Sink 直接放在 `trace/sinks/` 下。
 
 ```text
 CMakeLists.txt
@@ -809,7 +809,6 @@ trace/
 ├── batch.h                 # Batch 输出流和 BatchPtr 只读共享指针
 ├── batch.cpp               # 逐条编码、失败回滚、原地补齐批次头
 ├── record.h                # Record、Value 和 ValueT<T>
-├── serialize.h             # MessagePack 的 STL 适配
 ├── queue.h                 # 两级共用的有界队列模板
 ├── sink.h                  # ISink 接口和名称管理
 ├── sink_worker.h
@@ -822,7 +821,7 @@ example/
 test/
 ```
 
-根目录 `CMakeLists.txt` 将核心和 FileSink 编译为同一个 C++17 共享库 `libtrace.so`，主程序和用户动态库链接同一份库。安装时保留 `trace/` 下的相对路径，提供 `trace.h`、`tracer.h`、`record.h`、`serialize.h`、`batch.h`、`sink.h`、`sinks/file_sink.h` 及 nlohmann/json、msgpack、ETL 头文件。`queue.h` 和 `sink_worker.h` 仅供库内部使用。
+根目录 `CMakeLists.txt` 将核心和 FileSink 编译为同一个 C++17 共享库 `libtrace.so`，主程序和用户动态库链接同一份库。安装时保留 `trace/` 下的相对路径，提供 `trace.h`、`tracer.h`、`record.h`、`batch.h`、`sink.h`、`sinks/file_sink.h` 及 nlohmann/json 和 msgpack 头文件。`queue.h` 和 `sink_worker.h` 仅供库内部使用。
 
 ### 验收与性能评估
 
