@@ -49,7 +49,7 @@ void serialize(Archive& ar, Position& p) {
 | `std::pair`、`std::tuple` | 按元素顺序编码为数组，空元组写成空数组 |
 | `std::map`、`std::unordered_map` | `std::string` 键写成 map，其他键沿用键值对数组 `[[key, value], …]`，兼容现有 JSON 解码器。无序容器不保证输出顺序 |
 
-其他容器由业务侧按需提供适配。仅定义了 `to_json` 或 `adl_serializer` 的类型继续使用 JSON 转换。直接编码的 `double` 保持 64 位，已有解码器按字段读取，不能依赖字段顺序或浮点压缩后的字节数。
+其他容器由业务侧按需提供适配。采集数据只使用 MessagePack。仅提供 `to_json` 或 `adl_serializer` 的类型无法通过编译，业务侧需自行实现 `serialize` 或 `save`。直接编码的 `double` 保持 64 位，已有解码器按字段读取，不能依赖字段顺序或浮点压缩后的字节数。
 
 ### 1.2 Tracer 管理接口
 
@@ -690,16 +690,18 @@ class Batch {
 
     bool write(const std::uint8_t* data, std::size_t size);
     std::size_t written() const;
-    void writeJson(const nlohmann::json& data);
 
  private:
     const std::size_t header_size_;
     std::size_t count_ = 0;
-    std::vector<std::uint8_t> bytes_;
+    std::unique_ptr<std::uint8_t[]> bytes_;
+    std::size_t capacity_ = 0;
+    std::size_t pos_ = 0;
 };
 ```
 
-- **逐条编码**。首条追加时按批次上限预留 1、3 或 5 字节的 MessagePack 数组头。外层直接写入五字段 map，沿用原 JSON 对象的键顺序 `data`、`kind`、`name`、`stamp`、`version`。固定的键名、类型前缀和常量值预编码为连续字节片段，按段写入。业务数据直接写入同一缓冲区。仅兼容路径使用 `nlohmann::json::to_msgpack`。名称按字节长度选择 fixstr、str8、str16 或 str32。
+- **缓冲区**。每批首次追加时分配 4 KiB，`pos_` 指向下次写入位置。空间不足时取当前容量的两倍与本次写入所需总长度中的较大值，一次扩容并复制已写字节。长度溢出或分配失败时回滚当前记录。
+- **逐条编码**。首条追加时按批次上限预留 1、3 或 5 字节的 MessagePack 数组头。外层直接写入五字段 map，沿用原 JSON 对象的键顺序 `data`、`kind`、`name`、`stamp`、`version`。固定的键名、类型前缀和常量值预编码为连续字节片段，按段写入。业务数据直接写入同一缓冲区。名称按字节长度选择 fixstr、str8、str16 或 str32。
 - **失败回滚**。追加前保存缓冲区长度，完整写入后才增加计数。中途失败时恢复原长度，已入批记录及其截止时间不变。
 - **批次封装**。实际条数为 1–15、16–65535、65536 及以上时分别使用 fixarray、array16、array32。短批跨过长度边界时移除多余的头部占位字节。每批只调用一次 `finish()`，封装后保留记录数和字节数组。`size()` 返回记录数，`written()` 返回实际字节数。最后一个引用释放时销毁批次。
 
@@ -803,7 +805,7 @@ trace/
 ├── batch.h                 # Batch 输出流和 BatchPtr 只读共享指针
 ├── batch.cpp               # 逐条编码、失败回滚、原地补齐批次头
 ├── record.h                # Record、Value 和 ValueT<T>
-├── serialize.h             # STL 适配和 JSON 兼容路径
+├── serialize.h             # MessagePack 的 STL 适配
 ├── queue.h                 # 两级共用的有界队列模板
 ├── sink.h                  # ISink 接口和名称管理
 ├── sink_worker.h
@@ -834,7 +836,7 @@ test/
 | 队满与关闭 | 填满容量为 1 的队列，确认管理调用方重试、采集立即丢弃。恢复消费后管理请求成功。重复关闭后拒绝写入，按序排空后读取返回 `Closed` |
 | 队列与批次 | 设置两级容量分别为 3 条和 1 批，验证两级分别溢出时的计数。批量为 2 时两条立即分发，单条到期分发，空批次不输出 |
 | 字符数组 | `"abc"` 保存 3 字节，`"a\0b"` 保存 3 字节，`""` 保存 0 字节。无终止符的 3 字节数组完整保存，不越界读取 |
-| 快照 | 暂停消费，提交位姿和物化后的 Eigen 数据，修改或销毁原对象后恢复消费。解码结果仍为原值，`serialize` 和兼容路径的 `to_json` 在消费线程执行 |
+| 快照 | 暂停消费，提交位姿和物化后的 Eigen 数据，修改或销毁原对象后恢复消费。解码结果仍为原值，`serialize` 或 `save` 在消费线程执行 |
 | 编码兼容性 | 固定时间戳和输入，与原先整批 JSON 转 MessagePack 的字节逐一比较，覆盖 15/16、65535/65536 条边界、短尾批、长名称、嵌套结构及二进制值 |
 | 输出 | 同批交给两个输出，字节一致。连续写两批，流式解码得到两个数组。逐批验证 Autoware 对 `name`、`data`、`stamp` 的约束 |
 | 文件分卷 | 验证恰好达到上限、下一批切卷、超大批次独占一卷。同秒切卷、时间回拨及故障恢复后序号递增，同目录不同名称独立编号，重新添加 Sink 从该名称已有最大序号加一开始，同名冲突时跳过且不覆盖旧卷。逐卷解码，确认批次完整且无重复 |
