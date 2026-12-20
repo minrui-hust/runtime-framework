@@ -10,7 +10,7 @@
 | --- | --- |
 | Kconfig、west、`dmd_hal`、`CONFIG_PARAM_HOST_PORT` | 使用独立 CMake 工程，保留 `<param/param.h>` 入口，安装 `libparam.so`、公共头文件和 `param::param` 目标。 |
 | `Root` 管理参数树和 Flash A/B 分区 | 保留根包和 `getInstance()`。删除 `Storage`、分区切换、CRC/MD5、脏标记及 `Save/Load/Erase(Storage*)`。 |
-| ArduinoJson、`host/param_json_store.*` | `param::Config` 统一为 `nlohmann::json`。读写接口使用引用传参，保留嵌套 JSON 导入、导出，删除文件读写和其余 `host/` 适配代码。 |
+| ArduinoJson、`host/param_json_store.*` | `param2::Config` 统一为 `nlohmann::json`。读写接口使用引用传参，保留嵌套 JSON 导入、导出，删除文件读写和其余 `host/` 适配代码。 |
 | `etl::flat_map`、`etl::string_view` | 用 `std::map<std::string, std::unique_ptr<ParamBase>>` 持有键和条目，取消每包 32 项限制。 |
 | `etl::delegate`、`SchedulerLock` | 回调改用 `std::function`，全局互斥锁替换为 `std::shared_mutex`。 |
 
@@ -28,7 +28,7 @@
 管理操作统一由 `Root` 暴露。`ParamPack` 负责声明参数、挂载子包和注册包级回调，业务侧通过 `ParamHandle<T>` 读取当前值。以下省略内部存储和模板实现。
 
 ```cpp
-namespace param {
+namespace param2 {
 using StringView = std::string_view;
 using Config = nlohmann::json;
 using ConstConfig = const Config&;
@@ -116,7 +116,7 @@ class Root {
   Root() = default;
   ParamPack pack_;
 };
-}  // namespace param
+}  // namespace param2
 ```
 
 - `ParamPack` 禁止复制和移动，保持挂载地址稳定。`add()` 和 `mount()` 共享名称空间，名称不能为空、包含 `/` 或与当前包已有条目重名。注册失败保留已有条目，`add()` 返回无效句柄，`mount()` 返回 `false`。
@@ -139,12 +139,12 @@ class Root {
 ```cpp
 bool example() {
   // 声明和挂载，子包在挂载期间保持有效
-  static param::ParamPack filter;
+  static param2::ParamPack filter;
   auto gain = filter.add<double>("gain", 1.0);
-  if (!gain || !filter.add<int>("count", 0, param::PARAM_ATTR_VOLATILE))
+  if (!gain || !filter.add<int>("count", 0, param2::PARAM_ATTR_VOLATILE))
     return false;
 
-  auto& root = param::Root::getInstance();
+  auto& root = param2::Root::getInstance();
   if (!root.pack().mount("filter", filter)) return false;
 
   // 启动加载和运行期修改
@@ -153,7 +153,7 @@ bool example() {
 
   // 业务侧直接读取，管理侧按路径查询和导出
   const double current = gain.get();
-  param::Config value, info, saved;
+  param2::Config value, info, saved;
   return root.get("filter/gain", value) && value == current &&
          root.describe("filter/gain", info) && root.save(saved);
 }

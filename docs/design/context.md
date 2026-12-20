@@ -8,7 +8,7 @@ Runtime 持有 Context。按 Spec S04.1，Context 提供三类属性。
 
 | 属性类别 | 写入方 | 读取方式 |
 | --- | --- | --- |
-| 进程公共静态属性 | Runtime 填充进程信息，SessionManager 填充 Session ID 和目录 | `ctx.getProcessInfo()` 返回只读的 `ProcessInfo` |
+| 进程公共静态属性 | SessionManager 统一填写 ProcessInfo | `ctx.getProcessInfo()` 返回只读的 `ProcessInfo` |
 | Node 实例静态属性 | Runtime 在首个 Node 初始化前登记全部实例 | `ctx.getNodeInfo(name)` 返回实例名、类型和配置路径的只读引用 |
 | 进程公共动态属性 | Node | 按 `key` 读取最新值，按需接收变化通知 |
 
@@ -31,7 +31,7 @@ class Context {
   bool unlisten(ListenerId id);
 
  private:
-  friend class SessionManager;  // 启动时填写会话字段
+  friend class SessionManager;  // 启动时填写进程和会话字段
   ProcessInfo process_info_;
   std::map<std::string, NodeInfo> node_infos_;
   // 动态状态和监听器的存储结构暂不规定。
@@ -45,7 +45,7 @@ class Context {
 namespace dflow {
 struct NodeInfo {
   std::string name;
-  std::string type;
+  std::string type;  // 配置中的注册名，调用者传入的实例留空
   std::optional<std::string> config_path;    // 未提供配置文件时为空
 };
 
@@ -60,7 +60,6 @@ struct ProcessInfo {                         // 初始化后只读
   int64_t start_time_ns;                     // 启动时间
   std::map<std::string, std::string> extra;  // 扩展元数据，新增字段优先放此处
 
-  // SessionManager 在启动时填充以下字段
   std::string session_id;                    // 等于 Session 目录名
   std::filesystem::path process_dir;         // session.directory 解析后的会话根目录
   std::filesystem::path session_dir;         // <process_dir>/<session_id>
@@ -83,7 +82,7 @@ ctx.set("target_speed", 15.0);
 auto speed = ctx.get<double>("vehicle_speed");
 ```
 
-- 首次成功的 `set<T>` 或 `listen<T>` 将 `key` 绑定到类型 `T`，直到 Context 销毁。类型冲突时记 FATAL 并调用 `requestShutdown(5, reason)`。读取返回 `T{}`，写入返回 `false`，监听返回无效 ID `0`，原状态不变。
+- 首次成功的 `set<T>` 或 `listen<T>` 将 `key` 绑定到类型 `T`，直到 Context 销毁。类型冲突时记 ERROR 并请求有序关闭。读取返回 `T{}`，写入返回 `false`，监听返回无效 ID `0`，原状态不变。
 - `T` 必须可默认构造、可拷贝。建议使用小型值类型。业务自定义类型由读写双方约定，Core 无需引用具体类型。
 
 ## 4. 状态读写

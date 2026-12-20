@@ -1,6 +1,6 @@
 # Linux Trace 库设计
 
-[组件设计索引](../runtime-framework-design.md#3-组件设计索引) · [dflow 接入](tracer.md)
+[组件设计索引](../runtime-framework-design.md#3-组件设计索引) · [dflow 接入](trace-manager.md)
 
 ## 1. 对外接口
 
@@ -18,7 +18,9 @@
 
 ### 1.1 业务采集接口
 
-`<trace/trace.h>` 提供采集宏 `TRACE(name, ...)`，至少传一个数据参数，无返回值。单个值保留原格式，多个值按参数位置编码为一个数组，共用一个时间戳。例如 `TRACE("battery", 24.5, 3.2)` 的 `data` 为 `[24.5, 3.2]`。`TRACE_EVENT(msg)` 等价于 `TRACE("_evt", (msg))`。
+`<trace/trace.h>` 提供采集宏 `TRACE_DATA(name, ...)`，至少传一个数据参数，无返回值。单个值保留原格式，多个值按参数位置编码为一个数组，共用一个时间戳。例如 `TRACE_DATA("battery", 24.5, 3.2)` 的 `data` 为 `[24.5, 3.2]`。`TRACE_EVENT(msg)` 等价于 `TRACE_DATA("_evt", (msg))`。
+
+新版不提供 `TRACE` 别名，避免与 Autoware 的 `TRACE(key)` 冲突。
 
 - 总开关关闭时直接返回，不求值 `name` 和 `data`。启用时按完整信号名匹配，空名称跳过。
 - 采集间隔由[启动配置](#14-启动配置)中的 `items.<name>.interval_ms` 指定，缺省或为零时不限频。
@@ -210,8 +212,8 @@ int run(nlohmann::json cfg) try {
 
     if (!tracer.init(cfg)) return 1;
     const Position pos{1, 2, 3};
-    TRACE("position", pos);
-    TRACE("imu_acc", 9.81);
+    TRACE_DATA("position", pos);
+    TRACE_DATA("imu_acc", 9.81);
     tracer.fini();
     return 0;
 } catch (const std::exception&) {
@@ -242,7 +244,7 @@ Tracer 线程将记录逐条写入 MessagePack 缓冲区，分发前补齐数组
 ```mermaid
 flowchart TD
     subgraph App["业务线程"]
-        Call["TRACE(name, ...)"] --> Check{"信号启用且满足采集间隔？"}
+        Call["TRACE_DATA(name, ...)"] --> Check{"信号启用且满足采集间隔？"}
         Check -->|否| Skip["返回，不求值 data"]
         Check -->|是| Snapshot["记录时间戳，求值 data 并保存快照"]
     end
@@ -326,7 +328,7 @@ private:
     std::thread worker_;
 ```
 
-`management_mutex_` 串行化 `init`、`fini`、`addSink`、`removeSink` 和 `stat`。管理调用方持锁直到操作完成，包括等待增删结果和回收线程。Tracer 线程和 Sink 工作线程不获取这把锁。运行期间事件队列和采集配置的生命周期固定，`TRACE()` 不获取管理锁。筛选和限频均不加锁，放行后仅在提交记录时获取队列锁。
+`management_mutex_` 串行化 `init`、`fini`、`addSink`、`removeSink` 和 `stat`。管理调用方持锁直到操作完成，包括等待增删结果和回收线程。Tracer 线程和 Sink 工作线程不获取这把锁。运行期间事件队列和采集配置的生命周期固定，`TRACE_DATA()` 不获取管理锁。筛选和限频均不加锁，放行后仅在提交记录时获取队列锁。
 
 **初始化**
 
@@ -424,7 +426,7 @@ private:
 
 请求构造或入队失败时，调用方释放未移交的资源并返回 `false`，不等待 future。请求入队后，Tracer 线程逐个捕获请求处理异常，每个 promise 必须恰好完成一次。添加失败按上述流程回滚并应答 `false`。移除失败应答空指针，原 Worker 保持注册。移出成功后直接通过 promise 移交所有权。前一批分发失败也必须继续处理当前请求。
 
-**动态增删 Sink 只改变分发目标，不改变采集开关或限频状态。** 移除最后一个 Sink 后，事件队列和 Tracer 线程继续运行。符合采集条件的 `TRACE` 仍会求值、生成快照并入队。重新加入的 Sink 只接收排在添加请求之后的记录。
+**动态增删 Sink 只改变分发目标，不改变采集开关或限频状态。** 移除最后一个 Sink 后，事件队列和 Tracer 线程继续运行。符合采集条件的 `TRACE_DATA` 仍会求值、生成快照并入队。重新加入的 Sink 只接收排在添加请求之后的记录。
 
 #### 分发边界
 
@@ -440,9 +442,9 @@ private:
 
 **每个线程按信号名缓存 `TraceItem`。** 总开关关闭时跳过查表。启用时用当前名称查找，命中时只需一次哈希表查询。首次遇到该名称时读取启动配置并插入表项。查表、插入和更新 `last` 均无需加锁，放行后入队仍使用队列锁。
 
-例如两个 IMU 实例在同一线程交替执行 `TRACE(name_, getAcc())`。当 `name_` 分别为 `front/imu` 和 `rear/imu` 时，两者使用独立的启用状态、间隔和上次放行时间。
+例如两个 IMU 实例在同一线程交替执行 `TRACE_DATA(name_, getAcc())`。当 `name_` 分别为 `front/imu` 和 `rear/imu` 时，两者使用独立的启用状态、间隔和上次放行时间。
 
-以下成员补充到 `Tracer` 类中。宏需要访问的成员放在 `public` 区域，业务代码只调用 `TRACE`。
+以下成员补充到 `Tracer` 类中。宏需要访问的成员放在 `public` 区域，业务代码通过 `TRACE_DATA` 或 `TRACE_EVENT` 采集。
 
 ```cpp
 public:
@@ -475,7 +477,7 @@ private:
 `shouldTrace()` 读取一次系统时间。首次采集、达到间隔或当前时间早于 `last` 时放行，并用当前时间更新 `last`。不限频时每次都更新。`submit()` 直接将 `last` 复制到 `Record::stamp`，无需再次读时钟。组批超时仍使用单调时钟。
 
 ```cpp
-#define TRACE(signal, ...)                                         \
+#define TRACE_DATA(signal, ...)                                    \
   do {                                                             \
     static auto& trace_instance_ = ::trace::Tracer::getInstance(); \
     if (!trace_instance_.enabled()) break;                         \
@@ -483,7 +485,7 @@ private:
     if (trace_item_.shouldTrace()) trace_item_.submit(__VA_ARGS__);\
   } while (false)
 
-#define TRACE_EVENT(msg) TRACE("_evt", (msg))
+#define TRACE_EVENT(msg) TRACE_DATA("_evt", (msg))
 
 namespace trace {
 bool Tracer::TraceItem::shouldTrace() {
@@ -547,7 +549,7 @@ void Tracer::TraceItem::submit(Args&&... args) const noexcept {
 }  // namespace trace
 ```
 
-以 `TRACE("position", getPose())` 为例，总开关关闭、信号被过滤或间隔未到时，宏跳过提交，`getPose()` 不执行。放行后先记录系统时间，再在调用线程执行一次 `getPose()`，将结果直接传给 `submit()`。左值复制，右值可移动。入队时 `Record` 持有名称副本，后台序列化不依赖生产线程的名称存储。
+以 `TRACE_DATA("position", getPose())` 为例，总开关关闭、信号被过滤或间隔未到时，宏跳过提交，`getPose()` 不执行。放行后先记录系统时间，再在调用线程执行一次 `getPose()`，将结果直接传给 `submit()`。左值复制，右值可移动。入队时 `Record` 持有名称副本，后台序列化不依赖生产线程的名称存储。
 
 `getPose()` 在进入 `submit()` 前求值，异常直接传给调用方。`submit()` 内部的快照构造失败、入队异常或队满均计一次丢弃。上述情况均不回退放行时间。
 
@@ -591,10 +593,10 @@ struct Record {
 例如 Autoware 定位模块在采集点传入 `imu_meas->acc.transpose()`。原实现当场转 JSON，迁移到异步转换后必须在调用期间取得矩阵值。以下调用只采集加速度。
 
 ```cpp
-TRACE("imu_acc_meas", imu_meas->acc.transpose().eval());
+TRACE_DATA("imu_acc_meas", imu_meas->acc.transpose().eval());
 ```
 
-若还要按测量时间对齐，应把测量时间和加速度一起保存到拥有数据的业务结构体中，再将该结构体传给 `TRACE`。
+若还要按测量时间对齐，应把测量时间和加速度一起保存到拥有数据的业务结构体中，再将该结构体传给 `TRACE_DATA`。
 
 ### 3.5 事件队列与后台消费
 
@@ -712,7 +714,7 @@ class Batch {
 | 1 | `stamp` | 采集时的 Unix 纳秒数（`int64_t`），直接按 MessagePack 整数编码，保留原始纳秒值 |
 | 2 | `data` | 一个完整的 MessagePack 值。业务需要测量时间时自行携带 |
 
-`TRACE("event", "takeoff")` 是普通字符串信号，沿用相同的采集和输出规则。
+`TRACE_DATA("event", "takeoff")` 是普通字符串信号，沿用相同的采集和输出规则。
 
 ```json
 [
@@ -809,7 +811,7 @@ private:
 ```text
 CMakeLists.txt
 trace/
-├── trace.h                 # 对外入口，包含 tracer.h，定义 TRACE 宏
+├── trace.h                 # 对外入口，包含 tracer.h，定义 TRACE_DATA 和 TRACE_EVENT 宏
 ├── tracer.h                # Tracer 声明、统计类型和采集模板
 ├── tracer.cpp              # 单例、采集项缓存、限频、配置解析、批量编码和分发
 ├── batch.h                 # Batch 输出流和 BatchPtr 只读共享指针

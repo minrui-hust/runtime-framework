@@ -37,7 +37,7 @@
 | Session | 一次 Runtime 启动对应的运行会话及其目录。 |
 | 扩展层（ext） | 位于 Runtime Framework 之上的可选适配层，负责具体通信中间件集成及对外基础设施服务节点，独立于本 Spec 设计。 |
 | 开发模式 / 严格模式 | 开发模式自动使用默认配置；严格模式要求显式部署配置。 |
-| 组合部署 / 独立运行 | Runtime 创建并持有 Node / 调用者创建并持有 Node。 |
+| 组合部署 / 独立运行 | Runtime 按配置创建节点 / 调用者创建节点并将所有权移交 Runtime。 |
 
 ---
 
@@ -47,12 +47,12 @@
 | --- | --- | --- |
 | S01 | Node Model | 定义统一 Node 基类及运行接口。 |
 | S02 | Node Factory & Deployment | 通过工厂和配置实现单进程内 Node 实例化与组合部署。 |
-| S03 | Lifecycle Management | 统一管理 Node 生命周期、运行状态查询及异常处理。 |
+| S03 | Lifecycle Management | 统一驱动 Node 生命周期及异常处理。 |
 | S04 | Runtime Context | 提供进程内运行环境、Session 目录及轮转、动态状态读写及按键同步监听。 |
 | S05 | Thread Management | 统一线程创建、调度属性配置及运行信息查询。 |
 | S06 | Communication Middleware Agnostic | Runtime Core 与本地基础库均不绑定通信中间件，Node 自主选择通信实现。 |
 | S07 | Infrastructure Capabilities | 提供通信无关的本地基础库（Log、Trace、Parameter）、Monitor 接入点及 Core 支撑能力。 |
-| S08 | Standalone Development | 通过 `Runtime::run(Node&)` 独立运行。 |
+| S08 | Standalone Development | 通过 `Runtime::run(std::unique_ptr<NodeBase>)` 独立运行。 |
 
 ---
 
@@ -60,17 +60,17 @@
 
 ### S01 Node Model
 
-- Node 是基本运行单元，负责业务逻辑及资源管理。
-- Runtime 通过 `init(Runtime&)`、`start()`、`stop()`、`join()`、`fini()` 驱动 Node。派生类重写 `init` 时须先调用基类实现。
+- 节点是基本运行单元。Runtime 的统一接口为 `dflow::NodeBase`，原有数据流节点 `dflow::Node` 继承它，保留原构造方式、无参 `init()` 和执行行为。
+- Runtime 通过 `init(Runtime&)`、`start()`、`stop()`、`join()`、`fini()` 驱动 Node。重写 `init(Runtime&)` 时须先调用基类实现。`Node::init(Runtime&)` 注入 Runtime 后调用虚函数 `init()`，兼容旧派生类。
 - Node 可通过 Context 监听指定键的状态变化。
 
 ### S02 Node Factory & Deployment
 
-- Node 类型通过 `REGISTER_NODE(Type)` 注册。同名 Node 类型重复注册时禁止静默覆盖；Runtime 启动前检查并明确报告冲突类型名，拒绝启动。
+- Node 类型通过 `REGISTER_NODE(Type)` 注册。同名 Node 类型重复注册时禁止静默覆盖；Runtime 在创建配置节点前检查并明确报告冲突类型名，拒绝启动。
 - Factory 根据配置创建 Node 实例，支持同类型多实例。
 - Runtime 只管理当前单个进程，不负责拉起或管理其他进程。
 - 每个进程对应一份独立的配置文件；Runtime 启动时读取配置并实例化当前进程内的 Node。通过调整各进程配置即可改变 Node 的部署与组合关系。
-- `nodes` 以实例名为键。可选的 `config` 指向业务配置文件，相对路径以部署文件所在目录为基准。各 Node 自行决定文件格式、读取和校验方式及配置是否必需。
+- `nodes` 以实例名为键。可选的 `config` 指向业务配置文件，相对路径以部署文件所在目录为基准。通用节点自行决定配置格式和必需性。原有数据流节点由注册创建函数读取 JSON，按原约定传入含 `top` 的配置对象。
 
 ```json
 {
@@ -96,10 +96,10 @@
 
 ### S03 Lifecycle Management
 
-- Runtime 统一驱动 Node 生命周期、管理状态并处理异常。仅组合部署由 Runtime 创建和销毁 Node。
+- Runtime 统一驱动 Node 生命周期并处理异常。Runtime 统一持有并逆序销毁传入的节点和按配置创建的节点。
 - Node 负责业务资源的申请与释放。
 - Context 的生命周期覆盖 Node 及其线程、回调的完整生命周期。
-- Runtime 提供 Node 实例、类型、生命周期状态及状态变化时间的查询能力，供 Monitor 等基础设施使用。
+- NodeBase 自行记录当前生命周期状态。Context 提供实例名和类型等静态信息。
 
 ### S04 Runtime Context
 
@@ -152,7 +152,7 @@ ctx.unlisten(id);
 
 #### S05.1 线程创建与属性配置
 
-- 业务主动创建的线程统一使用 `runtime.thread().createThread(...)`。
+- 新接入的业务线程使用 `runtime.thread().createThread(...)`。兼容旧 Node 直接创建的线程，按外部线程处理。
 - Node 声明线程逻辑名称和执行内容；调度属性由系统集成人员通过部署配置指定，在业务代码执行前生效。
 - 管理属性：线程名称、所属 Node、Linux TID、调度策略、实时优先级、Nice 和 CPU 亲和性。
 
@@ -186,7 +186,7 @@ ctx.unlisten(id);
 #### S05.2 配置优先级与运行模式
 
 - **调度属性**：Node 仅声明线程逻辑名和执行内容。框架只应用部署配置中显式指定的属性，未指定的调度策略、优先级、nice 和 CPU 亲和性沿用直接创建 `std::thread` 时的继承行为。
-- **运行模式**：部署 JSON 顶层 `mode` 默认为 `dev`。Node 创建线程时若未匹配到配置，开发模式（`dev`）不干预调度属性，严格模式（`strict`）抛异常。
+- **运行模式**：部署 JSON 顶层 `mode` 默认为 `dev`。通过 `createThread()` 创建线程时若未匹配到配置，开发模式（`dev`）不干预调度属性，严格模式（`strict`）抛异常。
 - **失败处理**：`createThread()` 失败时抛出异常，不执行业务函数。ThreadManager 在抛出异常前回收已创建但初始化失败的线程。Runtime 捕获异常后有序关闭，退出码为 `5`。
 
 #### S05.3 外部线程发现、配置与快照
@@ -284,7 +284,7 @@ ctx.unlisten(id);
 
 #### S07.6 Monitor
 
-Runtime 负责 Monitor 的 `init()` 和 `fini()`，通过 Context 提供 `monitor_dir`，并允许 Monitor 查询 Node 状态和线程快照。`monitor` 配置可省略或为空对象。
+Runtime 负责 Monitor 的 `init()` 和 `fini()`，通过 Context 提供 `monitor_dir`。节点状态查询留待 Monitor 专项设计。`monitor` 配置可省略或为空对象。
 
 M01–M07 仅为候选需求，具体范围及实现留待 Monitor 专项设计（T11），不纳入当前验收。
 
@@ -300,13 +300,15 @@ M01–M07 仅为候选需求，具体范围及实现留待 Monitor 专项设计�
 
 ### S08 Standalone Development
 
-调用者创建并持有 Runtime 和 Node。`run(node)` 创建默认 Session，驱动 Node 生命周期，关闭完成后返回。独立运行与组合部署共用 Context 和线程服务机制。
+旧应用仍可自行构造 `dflow::Node` 并调用无参 `init()`，无需创建 Runtime。此路径不提供 Runtime 服务。
+
+调用者创建 Runtime 和 NodeBase 派生实例，通过 `std::unique_ptr` 将节点所有权移交 Runtime。`run(std::move(node))` 使用传入的运行配置创建 Session，未指定的字段采用默认值。未配置 `nodes` 时只驱动传入的实例。若同时配置 `nodes`，外部实例先登记，配置实例按名字典序登记，重名返回 2。全部节点关闭完成后返回。独立运行与组合部署共用 Context 和线程服务机制。
 
 ```cpp
 int main() {
     dflow::Runtime runtime;
-    PerceptionNode node("perception", dflow::Config("./config/perception.yaml"));
-    return runtime.run(node);
+    auto node = std::make_unique<PerceptionNode>("perception", "./config/perception.yaml");
+    return runtime.run(std::move(node));
 }
 ```
 

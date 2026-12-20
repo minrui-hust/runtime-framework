@@ -28,7 +28,7 @@ class SessionManager {
   SessionManager(const SessionManager&) = delete;
   SessionManager& operator=(const SessionManager&) = delete;
 
-  bool init(const Config& cfg);
+  bool init(const Config& cfg, const std::optional<std::string>& original = std::nullopt);
   void fini() noexcept;
 
  private:
@@ -38,16 +38,20 @@ class SessionManager {
 }  // namespace dflow
 ```
 
-- `init` 在 Runtime 步骤 3 创建会话，失败时释放已取得的进程锁并返回 `false`，Runtime 返回退出码 `3`。
-- `fini` 在 Runtime 步骤 17 释放进程锁，可重复调用。析构时兜底调用。
+- `init` 在 `initComponents()` 中创建会话，失败时释放已取得的进程锁并返回 `false`，Runtime 返回退出码 `3`。
+- `fini` 在 `finiComponents()` 末尾释放进程锁，可重复调用。析构时兜底调用。
 
 ## 2. 创建流程
 
+`SessionManager::init()` 先填写进程名、运行模式、构建版本、PID、启动时间和 Runtime UUID，再创建会话。
+
 1. 确保根目录存在，对 `.process.lock` 获取非阻塞排他锁（`flock(LOCK_EX | LOCK_NB)`），持有至 Runtime 关闭。同一根目录只允许一个实例运行，锁冲突时启动失败，退出码为 `3`。
 2. 按本地时间 `YYYYMMDD_HHMMSS` 创建目录，目录名即 Session ID。重名时依次追加 `_1`、`_2` 等后缀。
-3. 创建 `config/`，按配置创建已启用的输出目录。将补全默认值、解析路径后的配置写入 `config/effective.json`。有部署文件时，将原文件原样复制为 `config/deploy.json`。
+3. 创建 `config/`。其余输出目录由对应组件按需创建。将补全默认值、解析路径后的配置写入 `config/effective.json`。有部署文件时，将原文件原样复制为 `config/deploy.json`。
 4. 创建指向本次目录名的相对软链接，通过 `rename` 原子替换 `current`，再执行轮转。
-5. SessionManager 将 Session ID 和真实目录路径写入 `ctx_.process_info_` 的会话字段。Runtime 在步骤 4 补齐进程字段后，其他组件通过 `ctx.getProcessInfo()` 只读访问 [ProcessInfo](context.md#2-静态信息与状态归属)。
+5. SessionManager 将 Session ID 和真实目录路径写入 `ctx_.process_info_` 的会话字段。其他组件通过 `ctx.getProcessInfo()` 只读访问 [ProcessInfo](context.md#2-静态信息与状态归属)。
+
+若本次目录已创建但 `current` 尚未更新，初始化失败时仅尝试删除本次未完成的目录。更新成功后，即使后续组件启动失败，也保留该 Session 供排查。
 
 ## 3. 轮转
 
@@ -57,4 +61,4 @@ class SessionManager {
 
 ## 4. 独立运行
 
-`run(Node&)` 使用默认配置，沿用相同的加锁、创建和轮转流程。仅构造 Runtime 不创建目录。
+`run(std::move(node))` 沿用构造时的 `session` 配置，缺省时采用默认值，沿用相同的加锁、创建和轮转流程。仅构造 Runtime 不创建目录。

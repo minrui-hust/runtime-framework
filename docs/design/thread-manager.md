@@ -4,11 +4,11 @@
 
 ## 1. 职责与数据结构
 
-Node 通过 `Runtime::thread()` 使用线程服务。按 [Spec S05](../runtime-framework-spec.md#s05-thread-management)，线程来源决定配置查找方式。
+Node 通过 `Runtime::thread()` 使用线程服务。按 [Spec S05](../runtime-framework-spec.md#s05-thread-management)，线程来源决定配置查找方式。旧版 `Node` 直接创建的线程保持原行为，Runtime 运行时只能按外部线程发现，无法保证业务代码执行前应用调度属性。
 
 | 线程来源 | 归属与配置 |
 | --- | --- |
-| Node 主动创建 | 按 Node 实例名和线程逻辑名精确查找 `thread.nodes[node_name][thread_name]` |
+| 通过 `createThread()` 创建 | 按 Node 实例名和线程逻辑名精确查找 `thread.nodes[node_name][thread_name]` |
 | 外部线程自动发现 | `refresh()` 按 OS 线程名匹配 `thread.external`，首条命中规则决定归属和调度属性 |
 
 ```cpp
@@ -62,9 +62,9 @@ class ThreadManager {
 
 构造时只绑定 Context。由 [Runtime](runtime.md#2-启动与运行流程) 统一调用 `init` 和 `fini`，Node 通过 `thread()` 使用线程服务。
 
-- 步骤 4：`init(config_)` 从 `cfg.thread` 加载主线程、业务线程配置和外部线程匹配规则，初始化线程表并登记主线程。失败时自行回滚并返回 `false`。
-- 步骤 12：Runtime 主线程在[事件循环](runtime.md#主线程事件循环)中每秒调用一次私有接口 `refresh()`，退出循环后停止扫描。ThreadManager 不创建扫描线程，业务 Node 不能直接调用 `refresh()`。
-- 步骤 17：`fini()` 清理线程表和配置资源。业务线程已在步骤 13 回收。启动失败时，仅对已成功初始化的 ThreadManager 调用 `fini()`。
+- `init(config_.values)` 从 `cfg.thread` 加载主线程、业务线程配置和外部线程匹配规则，预先解析调度属性、编译外部线程正则，再初始化线程表并登记主线程。失败时自行回滚并返回 `false`。
+- Runtime 主线程在[事件循环](runtime.md#主线程事件循环)中每秒调用一次私有接口 `refresh()`，退出循环后停止扫描。ThreadManager 不创建扫描线程，业务 Node 不能直接调用 `refresh()`。
+- `fini()` 清理线程表和配置资源。业务线程已在 `destroyNodes()` 回收。初始化未完成时也允许调用 `fini()`。
 
 ## 2. createThread
 

@@ -67,7 +67,7 @@
           "description": "按 Node 实例名和线程逻辑名配置调度属性。实例必须在顶层 nodes 中声明。",
           "type": "object",
           "propertyNames": {
-            "$ref": "#/properties/nodes/propertyNames"
+            "$ref": "#/$defs/threadNodeName"
           },
           "additionalProperties": {
             "type": "object",
@@ -230,6 +230,10 @@
   },
   "additionalProperties": false,
   "$defs": {
+    "threadNodeName": {
+      "description": "部署文件中的线程归属使用已声明的节点名。通过 C++ 传入的实例也可作为线程归属。",
+      "$ref": "#/properties/nodes/propertyNames"
+    },
     "scheduling": {
       "description": "只应用显式配置的调度属性。省略策略时按线程实际策略校验。",
       "type": "object",
@@ -285,7 +289,7 @@
           "description": "已部署的 Node 实例名或 shared/<名称>。",
           "type": "string",
           "oneOf": [
-            { "$ref": "#/properties/nodes/propertyNames" },
+            { "$ref": "#/$defs/threadNodeName" },
             { "pattern": "^shared/[^/\\s]+$" }
           ]
         }
