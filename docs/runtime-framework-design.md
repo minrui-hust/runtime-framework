@@ -329,9 +329,9 @@ flowchart TD
 | D11 | 主线程用 `poll()` 等待 `signalfd` 和 `eventfd`，按超时刷新线程表 | Runtime Core 无需额外线程 | 独立事件处理线程 | [Runtime · 主线程事件循环](design/runtime.md#主线程事件循环) | 已确认 |
 | D12 | 退出码由框架决定，调用方在 `stop()` 前自行记录退出原因 | 供进程管理器区分启动故障 | 统一非 0 | [Runtime · 关闭请求与退出码](design/runtime.md#5-关闭请求与退出码) | 待确认 |
 | D13 | Runtime ID 为每次启动生成的 UUIDv4；Session ID 等于目录名 | Runtime ID 不依赖时钟，未校时也全局唯一 | Runtime ID 与 Session ID 合一 | [Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程) | 待确认 |
-| D14 | Session 目录名使用本地时间，同名追加 `_N`。轮转排序方式待确认 | 同秒重启时避免重名，时钟回拨可能影响排序 | 按目录时间及数字后缀排序 | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 轮转](design/session-manager.md#3-轮转) | 待确认 |
+| D14 | Session 目录名使用本地时间，同名追加 `_N`。历史目录按名字典序轮转 | 同秒重启时避免重名，时钟回拨可能影响排序 | 按目录时间及数字后缀排序 | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 轮转](design/session-manager.md#3-轮转) | 已确认 |
 | D15 | `session.directory` 直接作为会话根目录。组合部署和独立运行均只使用根目录下的 `.process.lock`，同根目录互斥，冲突时退出码为 3 | 进程崩溃时内核自动释放锁，无残留误判 | PID 文件（PID 复用导致误判） | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 独立运行](design/session-manager.md#4-独立运行) | 已确认 |
-| D16 | `session.max_sessions` 默认 10，最小 1，包含当前 Session。只清理符合命名规则的真实历史会话目录 | 保留当前 Session，跳过软链接和不符合命名规则的目录 | 按时间/空间配额清理 | [SessionManager · 轮转](design/session-manager.md#3-轮转) | 待确认 |
+| D16 | `session.max_sessions` 默认 10，最小 1，包含当前 Session。只清理符合命名规则的真实历史会话目录，轮转失败返回 3 | 保留当前 Session，跳过软链接和不符合命名规则的目录 | 按时间/空间配额清理 | [SessionManager · 轮转](design/session-manager.md#3-轮转) | 已确认 |
 | D17 | 独立运行在 run 中创建 Session，文件配置和内存配置分别默认取文件主名和可执行文件名 | 两种模式复用环境初始化流程 | 构造时创建 | [SessionManager · 独立运行](design/session-manager.md#4-独立运行) | 待确认 |
 | D18 | Node 借用 Runtime，Context 只承担进程信息、动态状态和通知 | Node 自带实例身份 | 为每个 Node 分配运行环境视图 | [总体架构](#2-总体架构)、[Context](design/context.md) | 已确认 |
 | D19 | 按 `key` 区分变量，首次写入或监听绑定类型，未写入时读取返回 `T{}` | 同类型变量可独立使用 | 按类型标识变量 | [Context](design/context.md) | 待确认 |
@@ -365,7 +365,7 @@ flowchart TD
 
 - 启动、关闭、异常处理与退出码（D06、D07、D08、D10、D12）
 
-- Session 标识与轮转（D13、D14、D16、D17）
+- Session 标识与轮转（D13、D17）
 
 - 动态状态与通知（D19、D21）
 

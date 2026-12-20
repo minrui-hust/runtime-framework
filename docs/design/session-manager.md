@@ -46,7 +46,7 @@ class SessionManager {
 `SessionManager::init()` 先填写进程名、运行模式、构建版本、PID、启动时间和 Runtime UUID，再创建会话。
 
 1. 确保根目录存在，对 `.process.lock` 获取非阻塞排他锁（`flock(LOCK_EX | LOCK_NB)`），持有至 Runtime 关闭。同一根目录只允许一个实例运行，锁冲突时启动失败，退出码为 `3`。
-2. 按本地时间 `YYYYMMDD_HHMMSS` 创建目录，目录名即 Session ID。重名时依次追加 `_1`、`_2` 等后缀。
+2. 将 `start_time_ns` 转为本地时间，按 `YYYYMMDD_HHMMSS` 创建目录，目录名即 Session ID。重名时依次追加 `_1`、`_2` 等后缀。
 3. 创建 `config/`。其余输出目录由对应组件按需创建。将补全默认值、解析路径后的配置写入 `config/effective.json`。有部署文件时，将原文件原样复制为 `config/deploy.json`。
 4. 创建指向本次目录名的相对软链接，通过 `rename` 原子替换 `current`，再执行轮转。
 5. SessionManager 将 Session ID 和真实目录路径写入 `ctx_.process_info_` 的会话字段。其他组件通过 `ctx.getProcessInfo()` 只读访问 [ProcessInfo](context.md#2-静态信息与状态归属)。
@@ -56,8 +56,8 @@ class SessionManager {
 ## 3. 轮转
 
 - `session.max_sessions` 默认 10，最小 1，包含当前 Session。
-- 只统计根目录下符合 Session 命名规则的真实子目录。始终保留当前 Session，从最旧的历史 Session 开始清理，直至数量不超过上限。删除失败时继续处理其余目录。此时日志尚未初始化，不记录轮转告警。
-- **待确认**：是否按目录名中的时间和数字后缀排序。系统时间回拨时，该顺序可能与启动顺序不一致。
+- 始终保留当前 Session。只清理根目录下符合 Session 命名规则的真实历史目录，按目录名字典序从小到大删除，直到总数不超过上限。同秒后缀按字符串比较，`_10` 排在 `_2` 前面。
+- 遍历或删除失败时立即停止轮转，向 stderr 输出错误并释放进程锁，Runtime 返回 3。保留已发布的本次 Session 和 `current` 指向，已删除的历史数据不回滚。
 
 ## 4. 独立运行
 

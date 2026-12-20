@@ -118,7 +118,7 @@
 - `session.directory` 直接作为会话根目录，默认 `./runtime`，不追加进程名。组合部署和独立运行均在根目录持有 `.process.lock`，锁冲突时返回退出码 3。
 - 每次启动创建一个 Session，同进程 Node 共享。目录名即 Session ID，采用本地时间 `YYYYMMDD_HHMMSS`，重名时依次追加 `_1`、`_2` 等后缀。
 - 启动时保存生效配置快照，有部署文件时一并保存原件，并将 `current` 软链接指向当前 Session。
-- `session.max_sessions` 默认 10，最小 1，包含当前 Session。始终保留当前 Session，仅从符合命名规则的真实子目录中清理最旧的历史 Session，详见[轮转规则](design/session-manager.md#3-轮转)。
+- `session.max_sessions` 默认 10，最小 1，包含当前 Session。始终保留当前 Session，仅清理符合命名规则的真实历史目录，按目录名字典序轮转。轮转失败时报告错误并终止启动，退出码为 3。详见[轮转规则](design/session-manager.md#3-轮转)。
 - Node 与基础库通过 Context 获取实际 Session 路径及各子目录（子目录可按需创建，避免生成空目录），独立运行时同样适用。
 
 目录结构：
