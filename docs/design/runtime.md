@@ -4,7 +4,7 @@
 
 ## 1. 职责、接口与关键成员
 
-Runtime 通过 `context()` 提供进程信息、目录、Node 静态信息及共享动态状态，通过 `threads()` 提供线程服务。上层扩展通过 `parameters()` 查询、修改和保存参数。业务 Node 和 Module 直接使用 param 库声明和读取参数。
+Runtime 通过 `context()` 提供进程信息、目录、Node 静态信息及共享动态状态，通过 `thread()` 提供线程服务。上层扩展直接调用 `param::Root` 查询和修改参数，通过 `param().save()` 显式保存活动文件。业务 Node 和 Module 直接使用 param 库声明和读取参数。
 
 ```cpp
 namespace dflow {
@@ -18,8 +18,8 @@ class Runtime {
   int run(Node& node);
 
   Context& context();
-  ThreadManager& threads();
-  ParameterManager& parameters();
+  ThreadManager& thread();
+  ParameterManager& param();
   void requestShutdown(int code = 0, const std::string& reason = {});
 
  private:
@@ -74,12 +74,12 @@ class Runtime {
 | 5 | 初始化 Logger | stderr，4 |
 | 6 | 启动信号线程和看门狗，启用线程表定期刷新 | 4 |
 | 7 | 初始化 Tracer，调用 `parameter_manager_.init(config_)` 解析默认和活动参数文件路径，再初始化 Monitor | 4，回滚已初始化组件 |
-| 8 | 组合部署逐个调用 `Node::Create`；独立运行直接使用传入的 Node。登记全部实例的 `NodeInfo`，再逐个调用 `parameter_manager_.mount(name, node.params())` | 2，进入步骤 13 |
+| 8 | 组合部署逐个调用 `Node::Create`；独立运行直接使用传入的 Node。登记全部实例的 `NodeInfo`，再逐个调用 `parameter_manager_.mount(node)` | 2，进入步骤 13 |
 | 9 | 逐个调用 Node 的 `init(Runtime&)`，完成参数声明和 Module 子包挂载 | 1，进入步骤 13 |
 | 10 | 调用一次 [ParameterManager](parameter-manager.md#2-加载与关闭) 的 `load()`，按[参数文件规则](parameter-manager.md#21-参数文件)初始化并加载活动参数，检查未使用项并写入启动快照 | 4，进入步骤 13 |
 | 11 | 逐个 `start()`，全部成功后对未创建的配置线程记 WARN | 5，进入步骤 13 |
 | 12 | 等待关闭请求（信号或 `requestShutdown`） | — |
-| 13 | 按阶段记录执行 stop、join，统一清理参数挂载，再执行 fini 并销毁托管 Node | — |
+| 13 | 按阶段记录执行 stop、join，结束参数管理，再执行 fini 并销毁托管 Node | — |
 | 14 | 关闭 Monitor，确认所有 `TRACE()` 调用已结束且不会再发起采集，再关闭 Tracer | — |
 | 15 | 停止线程表刷新并等待在途刷新完成，停止并等待信号线程和看门狗退出 | — |
 | 16 | 关闭 Logger（刷盘） | — |
@@ -92,7 +92,7 @@ class Runtime {
 1. 禁止新建业务线程。ext 停止接收参数管理请求并等待在途调用结束。Context 停止接受新监听和新回调，等待在途回调结束。
 2. 对进入过 `start()` 的 Node 置 `kStopping`，调用其 `stop()`，由 Node 通知工作线程退出并唤醒等待者。
 3. 对同一批 Node 调用 `join()`，由各 Node 回收自己持有的线程，完成后置 `kJoined`。
-4. 调用 `parameter_manager_.fini()`，清除本次运行成功挂载的全部 Node 参数包。独立运行也执行此步骤。
+4. 调用 `parameter_manager_.fini()`，当前实现为空，不卸载参数包。两个入口此后均不再访问 Root，进程退出前不再启动 Runtime。
 5. 对全部初始化成功的 Node 调用 `fini()`。正常结束置 `kStopped`，失败保留错误记录。组合部署最后逆序析构自建实例，独立运行仅解除对外部实例的借用。
 
 ## 4. 失败回滚与超时
@@ -107,7 +107,7 @@ class Runtime {
 
 | 中断点 | 处理 |
 | --- | --- |
-| 构造或参数包挂载失败 | 跳过全部 Node 生命周期接口。执行步骤 13 的参数清理后逆序销毁托管实例，退出码 2 |
+| 构造或参数包挂载失败 | 跳过全部 Node 生命周期接口。按步骤 13 结束参数管理后逆序销毁托管实例，保留已完成的挂载，退出码 2 |
 | `init(Runtime&)` 返回 false 或抛异常 | 标记 `kInitFailed`，失败实例自行回滚部分资源，已成功实例仅调用 `fini()` |
 | `parameter_manager_.load()` 失败 | 跳过所有 Node 的 `start()`，逆序执行 `fini()` 并清理组件，退出码 4 |
 | `start()` 返回 false 或抛异常 | 包括 `createThread()` 抛出的异常。记录错误，以退出码 `5` 进入步骤 13。失败实例与已启动实例一同执行 stop、join，回收已成功创建的线程。全部初始化成功的实例执行 fini |

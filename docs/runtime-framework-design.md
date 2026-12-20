@@ -166,7 +166,7 @@ dflow 在 `dflow` 命名空间提供进程级运行管理。Runtime 通过统一
 | `SessionManager` | Session 创建、锁、快照、软链接、轮转 | 内部 |
 | `Logger` | 配置外部日志库、输出目录和标签，退出时刷盘 | 内部 |
 | `Tracer` | 按会话目录创建并添加 FileSink，初始化和关闭进程级 Trace 库 | 内部 |
-| `ParameterManager` | 组织参数加载、声明校验、运行期变更与持久化，保存生效参数快照 | 通过 `Runtime::parameters()` 访问 |
+| `ParameterManager` | 挂载 Node 参数包、加载参数文件、保存启动快照和活动文件 | 查询和修改直接使用 `param::Root`，显式保存调用 `runtime.param().save()` |
 | `Monitor` | 接入外部监控库，提供 Node 和线程元数据，管理采集启停 | 内部 |
 
 ### 2.2 类关系图
@@ -192,6 +192,7 @@ classDiagram
     SessionManager --> Context : 写入会话信息
     Logger --> Context : 读取日志目录
     Tracer --> Context : 读取采集目录
+    ParameterManager ..> Node : 按实例名挂载参数包
     ParameterManager --> Context : 读取快照目录
     ParameterManager ..> ParamRoot : 按需访问 param::Root 单例
     Monitor --> Context : 读取目录和动态状态
@@ -261,7 +262,7 @@ flowchart TD
 
 | 改动位置 | 改造内容 |
 | --- | --- |
-| `node.h/.cpp` | 将原 Node 的根模块、执行器和工作线程实现迁到 FlowNode。通用 Node 持有 `param::ParamPack` 并通过 `params()` 返回引用，保留 `(name, cfg)` 构造方式，实现 [Node · 职责与接口](design/node.md#1-职责与接口) 的运行服务入口和生命周期契约。普通 Node 无需 `top` 配置。 |
+| `node.h/.cpp` | 将原 Node 的根模块、执行器和工作线程实现迁到 FlowNode。通用 Node 通过 `name()` 和 `params()` 分别返回实例名与参数包的引用，保留 `(name, cfg)` 构造方式，实现 [Node · 职责与接口](design/node.md#1-职责与接口) 的运行服务入口和生命周期契约。普通 Node 无需 `top` 配置。 |
 | `flow_node.h/.cpp` | 新增 `FlowNode : public Node`，重写全部五个生命周期接口，负责模块树和执行线程的启动、停止、等待及资源释放。在 `init(Runtime&)` 中读取自身的 JSON 配置文件，按文件中 `top` 的 `type/config` 创建根 Module 并配置、连接模块树。工作线程统一由 ThreadManager 创建。 |
 | 现有业务派生类 | 将 Node 派生类的 `init() override` 迁移到 `init(Runtime&) override`，先调用直接基类的初始化接口，例如 FlowNode 调用 `Node::init(runtime)`，其派生类调用 `FlowNode::init(runtime)`。依赖原数据流能力的类（如 `Ros2NodeV2`）改继承 FlowNode，同步修改基类构造和工作线程的启动、等待逻辑。 |
 
@@ -313,7 +314,7 @@ flowchart TD
 | D21 | 每次成功的 `set` 都触发监听回调 | 无需比较值是否相等 | 值相同不通知 | [Context](design/context.md) | 待确认 |
 | D22 | 在 `set` 调用线程中释放锁后按注册顺序同步执行回调 | 简化执行流程 | 专用线程异步派发 | [Context](design/context.md) | 已确认 |
 | D24 | 日志 Node 标签通过线程局部变量由 Framework 自动设置 | Node 零改动即可区分归属 | 每条日志手动带标签 | [Logger](design/logger.md) | 待确认 |
-| D25 | Node 参数包以实例名挂载到 Root；运行期变更回调在修改方线程同步执行；仅显式调用时持久化 | 同类型多实例不冲突；语义确定 | 自动持久化；回调异步派发 | [ParameterManager](design/parameter-manager.md) | 待确认 |
+| D25 | Node 参数包按实例名挂载至进程退出。上层直接使用 Root，回调在修改线程同步执行，显式保存由 ParameterManager 负责 | 同类型多实例不冲突；语义确定 | 自动持久化；回调异步派发 | [ParameterManager](design/parameter-manager.md) | 已确认 |
 | D26 | Monitor 通过线程元数据回调 + 自定义 `RuntimeCollector` 接入 Runtime 归因信息，录制状态联动由 `Monitor` 桥接 | 外部 Monitor 库零依赖 `dflow`，同时支持独立运行与进程内归因 | 外部监控库直接依赖 `dflow::Runtime` | [Monitor](design/monitor.md) | 待确认 |
 | D27 | `createThread` 在新线程内先应用调度属性再执行业务函数，成功返回由 Node 持有的 `std::thread`，失败跳过业务函数并抛异常 | 满足“业务代码执行前生效、失败终止启动” | 创建后由外部线程设置（存在竞态窗口） | [ThreadManager · createThread](design/thread-manager.md#2-createthread) | 已确认 |
 | D28 | ThreadManager 提供线程快照，Monitor 或上层 Node 按需检测异常 | 调度配置与告警策略分离 | ThreadManager 内置漂移检测和告警 | [ThreadManager · 线程快照](design/thread-manager.md#32-线程快照)、[Monitor](design/monitor.md) | 已确认 |
@@ -325,7 +326,7 @@ flowchart TD
 | D34 | Node 和 Module 分别继承 `EnableFactory<Node>` 和 `EnableFactory<Module>` | 复用工厂逻辑并隔离类型 | 共用注册表或另建专用工厂 | [调整注册与创建逻辑](#42-调整注册与创建逻辑) | 已确认 |
 | D35 | Context 集中保存进程和会话信息，基础库组件通过 `ctx.getProcessInfo()` 读取路径 | SessionManager 统一负责目录操作，使用方只读路径 | 各组件直接查询 SessionManager | [类关系图](#22-类关系图)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[ParameterManager](design/parameter-manager.md)、[Logger](design/logger.md)、[Tracer](design/tracer.md)、[Monitor](design/monitor.md) | 已确认 |
 | D36 | 构造仅保存配置和建立依赖，两个 run 重载管理环境及 Node 生命周期，析构兜底 | 统一运行流程，外部实例保留调用者所有权 | 公开多阶段接口或构造时启动服务 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[独立运行](#112-独立运行) | 已确认 |
-| D37 | Runtime 通过 `context()`、`threads()` 和 `parameters()` 暴露组件，Context 按实例名提供只读 Node 信息，Runtime 保留 requestShutdown() | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
+| D37 | Runtime 通过 `context()`、`thread()` 和 `param()` 暴露组件，Context 按实例名提供只读 Node 信息，Runtime 保留 requestShutdown() | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
 | D38 | 一份部署文件对应一个进程，部署字段直接放在顶层，省略 name 时使用文件名去掉扩展名 | 简化常用配置 | 嵌套进程对象并强制填写进程名 | [组合部署](#111-组合部署)、[CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 | D39 | 部署 JSON 以 dflow.schema.json 定义结构与字段说明，运行时补充环境校验 | 编辑器、启动入口和 --check 共用配置约束 | 在文档和代码中重复维护字段表 | [CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 
@@ -343,7 +344,7 @@ flowchart TD
 
 - 动态状态与通知（D19、D21）
 
-- 日志标签、参数生效及监控接入（D24、D25、D26）
+- 日志标签及监控接入（D24、D26）
 
 
 ### B.2 范围外与后续事项

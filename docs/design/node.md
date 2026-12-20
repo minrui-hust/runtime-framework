@@ -12,6 +12,7 @@ class Node {  // 仅展示 Runtime 相关接口，省略基类
  public:
   Node(const std::string& name, const Config& cfg);
   virtual ~Node();
+  const std::string& name() const noexcept;
   param::ParamPack& params();
   virtual bool init(Runtime& runtime);
   virtual bool start();
@@ -30,7 +31,7 @@ class Node {  // 仅展示 Runtime 相关接口，省略基类
 #define REGISTER_NODE(Type)  // 见第 3 节
 ```
 
-每个 Node 实例持有自己的参数包，`params()` 返回该成员的引用，构造完成后即可访问。Runtime 在调用 `init()` 前通过 [ParameterManager](parameter-manager.md#2-加载与关闭) 挂载参数包。业务代码只操作本实例的 `params()`，自行组织 Module 子包。
+`name()` 返回构造时保存的实例名，`params()` 返回 Node 持有的参数包。两者在构造完成后即可访问。Runtime 在 `init()` 前将 Node 引用传给 [ParameterManager](parameter-manager.md#2-加载与关闭)，按实例名挂载参数包。业务代码只操作本实例的 `params()`，自行组织 Module 子包。Node 和 Module 须保证参数包及 Hook 在参数访问结束前有效。销毁时无需解除挂载。
 
 五个生命周期接口均为非纯虚函数。派生类按需重写，并满足 [生命周期与状态机](#2-生命周期与状态机) 的阶段要求。
 

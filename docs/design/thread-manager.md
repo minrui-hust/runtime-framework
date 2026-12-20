@@ -4,7 +4,7 @@
 
 ## 1. 职责与数据结构
 
-Node 通过 `Runtime::threads()` 使用线程服务。按 [Spec S05](../runtime-framework-spec.md#s05-thread-management)，线程来源决定配置查找方式。
+Node 通过 `Runtime::thread()` 使用线程服务。按 [Spec S05](../runtime-framework-spec.md#s05-thread-management)，线程来源决定配置查找方式。
 
 | 线程来源 | 归属与配置 |
 | --- | --- |
@@ -60,7 +60,7 @@ class ThreadManager {
 
 ### 1.1 生命周期
 
-构造时只绑定 Context。由 [Runtime](runtime.md#2-启动与运行流程) 统一调用 `init` 和 `fini`，Node 通过 `threads()` 使用线程服务。
+构造时只绑定 Context。由 [Runtime](runtime.md#2-启动与运行流程) 统一调用 `init` 和 `fini`，Node 通过 `thread()` 使用线程服务。
 
 - 步骤 4：`init(config_)` 从 `cfg.thread` 加载框架线程、业务线程配置和外部线程匹配规则，初始化线程表并登记主线程。失败时自行回滚并返回 `false`。
 - ThreadManager 不创建扫描线程。Runtime 可通过友元权限调用私有接口 `refresh()`，业务 Node 不能直接调用。扫描驱动方和周期待定。
@@ -72,7 +72,7 @@ class ThreadManager {
 
 ```cpp
 // worker_ 是 Node 的 std::thread 成员
-worker_ = runtime_->threads().createThread(name(), "worker", fn);
+worker_ = runtime_->thread().createThread(name(), "worker", fn);
 ```
 
 1. 调用方传入自身实例名。通过 `ctx_.getNodeInfo(node_name)` 校验实例。线程逻辑名须匹配 `[a-z0-9_]{1,32}`，同一实例内唯一。将两个名称复制到线程记录，不保留参数引用。

@@ -105,7 +105,7 @@
 
 #### S04.1 通用要求
 
-- Runtime 持有进程级 Context。Node 通过 `runtime.context()` 访问只读进程信息和共享状态，通过 `runtime.threads()` 使用线程服务。
+- Runtime 持有进程级 Context。Node 通过 `runtime.context()` 访问只读进程信息和共享状态，通过 `runtime.thread()` 使用线程服务。
 
 | 属性类别 | 基础内容（第一版） | 扩展方式与约束 |
 | --- | --- | --- |
@@ -157,7 +157,7 @@ ctx.unlisten(id);
 
 #### S05.1 线程创建与属性配置
 
-- 业务主动创建的线程统一使用 `runtime.threads().createThread(...)`。
+- 业务主动创建的线程统一使用 `runtime.thread().createThread(...)`。
 - Node 声明线程逻辑名称和执行内容；调度属性由系统集成人员通过部署配置指定，在业务代码执行前生效。
 - 管理属性：线程名称、所属 Node、Linux TID、调度策略、实时优先级、Nice 和 CPU 亲和性。
 
@@ -198,7 +198,7 @@ ctx.unlisten(id);
 
 - **自动发现**：周期扫描进程内的外部线程，按 OS 线程名依次匹配 `thread.external`。首条命中规则指定所属 Node 或进程级共享归属（如 `shared/ros2`）及调度属性。
 - **属性应用**：首次匹配后应用调度策略、实时优先级、Nice 和 CPU 亲和性。配置生效前线程可能已经运行，扫描间隔内结束的短生命周期线程可能无法发现。
-- **线程快照查询**：维护全进程线程视图（归属、名称与 Linux TID 映射、来源、生命周期、配置错误码、期望属性及 OS 实际调度属性），通过 `runtime.threads().getThreadInfo()` 提供快照，供 Monitor 及外部工具做线程归因。
+- **线程快照查询**：维护全进程线程视图（归属、名称与 Linux TID 映射、来源、生命周期、配置错误码、期望属性及 OS 实际调度属性），通过 `runtime.thread().getThreadInfo()` 提供快照，供 Monitor 及外部工具做线程归因。
 - **未匹配线程**：保留在快照中，归属为 `unknown`，不修改调度属性，不因未匹配而告警。
 
 外部线程规则配置示例：
@@ -383,9 +383,9 @@ dflow ad_core.json
 | A02 | `REGISTER_NODE(Type)` | 注册 Node 类型 |
 | A03 | `ctx.listen<T>(key, callback)`、`ctx.unlisten(id)` | 注册和取消动态状态监听 |
 | A04 | `ctx.get<T>(key)`、`ctx.set(key, value)` | 读取及更新进程公共动态状态 |
-| A05 | `runtime.threads().createThread(...)` | 返回由 Node 持有并回收的 `std::thread`，失败抛异常 |
+| A05 | `runtime.thread().createThread(...)` | 返回由 Node 持有并回收的 `std::thread`，失败抛异常 |
 | A06 | `ctx.getProcessInfo()` | 获取只读进程信息及 Session 路径 |
-| A07 | `ctx.getNodeInfo(name)`、`runtime.threads().getThreadInfo()` | 按实例名获取单个 Node 的静态信息只读引用，查询线程信息快照 |
+| A07 | `ctx.getNodeInfo(name)`、`runtime.thread().getThreadInfo()` | 按实例名获取单个 Node 的静态信息只读引用，查询线程信息快照 |
 
 ### 公开接口边界
 
