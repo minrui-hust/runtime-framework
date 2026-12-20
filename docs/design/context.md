@@ -62,9 +62,8 @@ struct ProcessInfo {                         // 初始化后只读
 
   // SessionManager 在启动时填充以下字段
   std::string session_id;                    // 等于 Session 目录名
-  std::filesystem::path process_dir;         // <session.directory>/<name>
+  std::filesystem::path process_dir;         // session.directory 解析后的会话根目录
   std::filesystem::path session_dir;         // <process_dir>/<session_id>
-  std::filesystem::path persistent_dir;      // <process_dir>/persistent
   std::filesystem::path config_dir;
   std::filesystem::path log_dir;
   std::filesystem::path trace_dir;
@@ -106,5 +105,6 @@ ctx.unlisten(id);
 - `listen<T>` 只监听指定的 `key`，返回当前 Context 内唯一的非零 ID。注册时不回放已有值。空回调返回 `0`。
 - 同一次 `set` 按注册顺序调用仍有效的监听器，传入本次写入的值。引用仅在回调期间有效。不同线程的写入可并发调用同一监听器，不保证跨线程回调顺序。
 - 回调应保持轻量。回调内可读取状态或写入其他键，避免循环触发。回调抛异常时记录错误、请求关闭，并继续调用其余监听器。
+- Runtime 在调用任何 Node 的 `stop()` 前等待在途回调结束。回调不得等待 Node 生命周期推进，也不得等待依赖停止流程才能完成的操作，例如等待由 `stop()` 唤醒的工作线程退出。
 - `unlisten(id)` 使该监听器立即失效，尚未开始的回调跳过。无效或已注销的 ID 返回 `false`。成功注销返回 `true`。在回调外注销时，等待该监听器正在执行的回调结束。在 Context 回调内注销时只标记失效，避免互相等待。
 - Node 自行保存 ID，在释放回调依赖的资源前从回调外注销。若在回调内注销，调用方须另行保证对象存活至所有在途调用结束。Runtime 在 [关闭流程](runtime.md#3-关闭顺序) 开始时停止接受新监听和新回调，并等待在途回调结束。

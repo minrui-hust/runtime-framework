@@ -47,7 +47,7 @@ class ParameterManager {
 | 7 | Runtime 调用 `parameter_manager_.init(config_)`，解析 `parameter.default_param_file` 和 `parameter.active_param_file` 的路径，暂不读取参数值。 |
 | 8 | 登记全部 Node 信息后，Runtime 在首个 Node 初始化前逐个调用 `parameter_manager_.mount(node)`。 |
 | 9 | 各 Node 在 `init(Runtime&)` 返回前完成参数声明和 Module 子包挂载。此时只使用声明默认值。 |
-| 10 | 全部 Node 初始化成功后，Runtime 调用一次 `parameter_manager_.load()`，有活动文件时通过 `root.load(cfg)` 应用参数，检查未使用项并写入启动快照。 |
+| 10 | 全部 Node 初始化成功后，Runtime 调用一次 `parameter_manager_.load()`，有活动文件时通过 `root.load(cfg)` 应用参数，并写入启动快照。 |
 | 11 | `load()` 成功后才调用各 Node 的 `start()`。依赖最终参数值的业务初始化放在此阶段。 |
 | 13 | 业务线程退出后、Node 的 `fini()` 前，Runtime 调用 `parameter_manager_.fini()`，当前实现为空。此后不再通过 Root 访问参数树。 |
 
@@ -73,9 +73,11 @@ bool ParameterManager::mount(Node& node) {
 
 删除活动文件后，下次启动会重新执行上述初始化流程。`root.set()` 只修改内存，`runtime.param().save()` 只写活动文件，出厂文件始终只读。
 
-加载前校验已声明参数的类型和范围，未匹配声明的键逐项记 WARN。文件不可读、复制失败、JSON 解析失败、参数校验失败或快照写入失败时，`load()` 返回 `false`。已有活动文件损坏时保留原文件，Runtime 跳过全部 `start()`，执行回滚并返回退出码 4。
+`root.load(cfg)` 忽略未知键，按声明类型转换参数，业务范围由前置 Hook 校验。批量加载允许部分成功，返回 `false` 时已写入的值不回滚。
 
-启动快照写入 `ctx.getProcessInfo().config_dir / "parameters.json"`，记录参数名、类型、生效值和来源。快照仅用于本次运行留档。
+文件读取、复制、JSON 解析、`root.load()` 或快照生成、写入失败时，`load()` 返回 `false`。Runtime 保留已有活动文件，跳过全部 `start()`，清理资源并返回退出码 4。
+
+启动快照将 `root.describe("", out)` 的结果直接写入 `config/parameters.json`，每个参数包含 `default`、`value`、`read_only` 和 `volatile`。
 
 ## 3. 运行期管理
 
@@ -92,4 +94,4 @@ ext 在加载完成后开放请求，将所有 `set()` 和显式保存请求串�
 
 ## 4. 集成验证
 
-按 Spec S07.5 验证标量及数组、命名空间隔离、类型与范围校验、线程安全的句柄读取和变更回调。验证参数元信息枚举。覆盖正常退出、部分挂载失败和初始化失败，确认销毁参数包前所有相关访问已结束。每次启动使用独立进程。
+按 S07.5 验证标量及数组、命名空间隔离、句柄并发读取和变更回调。验证未知键被忽略、快照与 `describe()` 一致、转换失败或 Hook 拒绝导致部分加载时不启动 Node。覆盖正常退出、部分挂载失败和初始化失败，确认销毁参数包前所有相关访问已结束。每次启动使用独立进程。

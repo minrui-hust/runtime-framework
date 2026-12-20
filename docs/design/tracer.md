@@ -35,16 +35,17 @@ Runtime 保证初始化和关闭不与 `TRACE()` 并发。正常退出和启动�
 
 ## 2. Node 接入
 
-- 同一信号只由一个线程采集。多个实例可在同一调用点传入各自的信号名。名称存储须在线程退出前保持有效且不变，详见[使用约束](linux-trace.md#使用约束)。多个 Node 或线程需要分别采集同类数据时，使用不同的信号名，例如 `front/imu_acc` 和 `rear/imu_acc`。
+- 同名信号在线程内共享限频状态，跨线程独立限频。多个实例可在同一调用点传入各自的信号名。线程缓存持有名称副本，支持临时字符串，详见[使用约束](linux-trace.md#使用约束)。多个 Node 或线程需要分别采集同类数据时，使用不同的信号名，例如 `front/imu_acc` 和 `rear/imu_acc`。
 - Node 和 Module 直接使用库的[业务采集接口](linux-trace.md#11-业务采集接口)。自定义类型（含 `dflow::Data` 派生类）须提供可独立保存的[数据快照](linux-trace.md#34-数据快照与类型擦除)，并实现 MessagePack 的 `serialize` 或 `save`。仅提供 JSON 转换无法通过编译。
 - [业务共享库](node.md)保留到进程退出，确保 Node 销毁后，队列中快照的序列化函数和析构函数仍然有效。
 
-### 依赖 Node 的输出
+### 扩展 Sink
 
-全局停采时扩展跳过输出创建。启用时，扩展 Node 在步骤 9 或 11 取得发布器等依赖后，按[Sink 管理](linux-trace.md#32-sink-管理)的约定自行构造 Sink 并调用 `addSink`。例如 ROS2 扩展可以把发布器直接传给 `Ros2Sink` 的构造函数。Tracer 线程取出添加请求并确认名称唯一后，创建并启动该实例的 `SinkWorker`，注册成功后 `addSink` 才返回 `true`。文件和 ROS 两路共用一个 Tracer 线程，合计三个后台线程。Trace 核心无需链接 ROS2。
+启用采集时，扩展 Node 在依赖就绪后调用 [`addSink()`](linux-trace.md#32-sink-管理)。注册成功后，Trace 持有 Sink。
 
-步骤 13 中，添加成功的 Node 在销毁依赖前调用 `removeSink(name)` 并等待该路队列排空、线程退出和实例销毁。初始化中途失败时也按此顺序回滚。扩展只移除自己添加的实例，本地文件继续接收其他 Node 的收尾数据。
+- 借用 Node 资源的 Sink，Node 在释放资源前须成功调用 `removeSink(name)`，启动回滚时同样适用。移除失败由 Node 重试或终止进程。
+- 独立持有依赖资源的 Sink 可交由 Trace 在 `fini()` 时销毁。
 
 ## 3. 集成验收
 
-验证多个 Node 共用采集实例和筛选规则，不同线程采集不同信号，同一调用点的多个实例按信号名独立限频，本地分卷位于当前 Session 的 `trace/`，文件名符合 `local_<序号>_YYYYMMDD_HHMMSS.msgpack`，扩展输出在依赖就绪后加入、依赖释放前移除。覆盖初始化失败回滚和正常退出，确认 Node 清理期间提交的最后一批数据也能写出。库本身的测试见[验收与性能评估](linux-trace.md#验收与性能评估)。
+验证多个 Node 共用采集实例和筛选规则，不同线程采集不同信号，同一调用点的多个实例按信号名独立限频，本地分卷位于当前 Session 的 `trace/`，文件名符合 `local_<序号>_YYYYMMDD_HHMMSS.msgpack.lz4`，借用资源的 Sink 在资源释放前移除，独立持有资源的 Sink 可随 Trace 关闭。覆盖初始化失败回滚和正常退出，确认 Node 清理期间提交的最后一批数据也能写出。库本身的测试见[验收与性能评估](linux-trace.md#验收与性能评估)。

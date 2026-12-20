@@ -21,7 +21,7 @@
 | 单进程内 Node 的组合部署与生命周期管理 | 多进程拉起、保活与进程间编排（由外部进程管理器负责） |
 | 进程级运行环境、Session、动态状态及通知 | 跨进程业务协调（由相关 Node 实现） |
 | 线程创建、调度属性配置及运行信息查询 | 通信机制选择与实现（由 Node 自主选择） |
-| 通信无关的本地基础设施基础库（Log、Trace、Monitor、Parameter）及 Core 对基础设施/录制的通用支撑 | 通信中间件适配及对外基础设施服务节点（如 LoggerNode、MonitorNode、ParameterNode、RecorderNode、rosbag2 录制适配等，归入后续扩展层 `ext`） |
+| 通信无关的本地基础设施基础库（Log、Trace、Parameter）、Monitor 接入点及 Core 对基础设施/录制的通用支撑 | 通信中间件适配及对外基础设施服务节点（如 LoggerNode、MonitorNode、ParameterNode、RecorderNode、rosbag2 录制适配等，归入后续扩展层 `ext`） |
 | Node 独立运行调试 | 逐条处理的事件传递（采用独立事件机制） |
 | | 安全关键状态切换（由业务协调与安全门禁保障） |
 | | 系统级性能采集（可由外部工具独立执行） |
@@ -51,7 +51,7 @@
 | S04 | Runtime Context | 提供进程内运行环境、Session 目录及轮转、动态状态读写及按键同步监听。 |
 | S05 | Thread Management | 统一线程创建、调度属性配置及运行信息查询。 |
 | S06 | Communication Middleware Agnostic | Runtime Core 与本地基础库均不绑定通信中间件，Node 自主选择通信实现。 |
-| S07 | Infrastructure Capabilities | 提供通信无关的本地基础库（Log、Trace、Monitor、Parameter）及 Core 支撑能力。 |
+| S07 | Infrastructure Capabilities | 提供通信无关的本地基础库（Log、Trace、Parameter）、Monitor 接入点及 Core 支撑能力。 |
 | S08 | Standalone Development | 通过 `Runtime::run(Node&)` 独立运行。 |
 
 ---
@@ -115,27 +115,22 @@
 
 #### S04.2 Session 管理
 
-- 一次 Runtime 启动对应一个 Session，启动时创建唯一的 Session ID 和 Session 目录。
-- Session 目录采用**日期时间命名**（如 `20261213_113000/`；同秒重启去重及未校时场景处理见 [SessionManager · 创建流程](design/session-manager.md#2-创建流程)）。
-- 各进程独立创建、管理和轮转自己的 Session 目录；同进程 Node 共享本次 Session 的目录。
+- `session.directory` 直接作为会话根目录，默认 `./runtime`，不追加进程名。组合部署和独立运行均在根目录持有 `.process.lock`，锁冲突时返回退出码 3。
+- 每次启动创建一个 Session，同进程 Node 共享。目录名即 Session ID，采用本地时间 `YYYYMMDD_HHMMSS`，重名时依次追加 `_1`、`_2` 等后缀。
 - 启动时保存生效配置快照，有部署文件时一并保存原件，并将 `current` 软链接指向当前 Session。
-- 按部署配置中的 `session.max_sessions`（未配置时采用框架默认值）保留最近的会话，优先清理最旧的已结束会话；活动会话及 `persistent` 不清理。
+- `session.max_sessions` 默认 10，最小 1，包含当前 Session。始终保留当前 Session，仅从符合命名规则的真实子目录中清理最旧的历史 Session，详见[轮转规则](design/session-manager.md#3-轮转)。
 - Node 与基础库通过 Context 获取实际 Session 路径及各子目录（子目录可按需创建，避免生成空目录），独立运行时同样适用。
 
 目录结构：
 
 ```text
-runtime/
-└── ad_core/
-    ├── current -> 20261213_113000/
-    ├── 20261213_091522/
-    ├── 20261213_113000/
-    │   ├── config/
-    │   ├── log/
-    │   ├── trace/
-    │   ├── monitor/
-    │   └── record/
-    └── persistent/
+<session.directory>/
+├── .process.lock
+├── current -> 20261213_113000
+├── 20261213_091522/
+└── 20261213_113000/
+    ├── config/                         # 启动时创建
+    └── log/  trace/  monitor/  record/  # 按需创建
 ```
 
 #### S04.3 Dynamic Context
@@ -191,7 +186,7 @@ ctx.unlisten(id);
 #### S05.2 配置优先级与运行模式
 
 - **调度属性**：Node 仅声明线程逻辑名和执行内容。框架只应用部署配置中显式指定的属性，未指定的调度策略、优先级、nice 和 CPU 亲和性沿用直接创建 `std::thread` 时的继承行为。
-- **运行模式**：未匹配到线程配置时，开发模式不干预调度属性，严格模式抛异常。
+- **运行模式**：部署 JSON 顶层 `mode` 默认为 `dev`。Node 创建线程时若未匹配到配置，开发模式（`dev`）不干预调度属性，严格模式（`strict`）抛异常。
 - **失败处理**：`createThread()` 失败时抛出异常，不执行业务函数。ThreadManager 在抛出异常前回收已创建但初始化失败的线程。Runtime 捕获异常后有序关闭，退出码为 `5`。
 
 #### S05.3 外部线程发现、配置与快照
@@ -206,6 +201,7 @@ ctx.unlisten(id);
 ```json
 {
   "name": "ad_core",
+  "nodes": { "control": { "type": "ControlNode" } },
   "thread": {
     "external": [
       {
@@ -241,9 +237,9 @@ ctx.unlisten(id);
 
 #### S07.1 总体要求与边界
 
-- 本 Framework 提供 **Log、Trace、Monitor、Parameter** 四项通信无关的本地基础设施能力，均以独立基础库形式交付，支持脱离 Runtime 独立使用。
+- Log、Trace、Parameter 以独立基础库形式交付，可脱离 Runtime 使用。Monitor 当前仅预留接入点。
 - Runtime Core 为基础设施及后续扩展层（ext）提供统一支撑：Session 目录、Node 运行信息查询、线程快照查询、动态状态通道及基础库生命周期挂载时机。
-- **统一时间基准**：Log、Trace、Monitor 输出的数据均采用可关联的统一时间戳基准（具体时钟与仿真时间机制见 Design T09、T15），确保跨模块排查及上层录制扩展离线分析时可对齐到同一时间轴。
+- **统一时间基准**：Log、Trace、Monitor 仅记录 `CLOCK_REALTIME` 时间戳，以 Unix Epoch 起算，单位为纳秒。日志可格式化显示。系统校时可能导致时间戳跳变或回退，记录保留原值。
 - 对外控制/查询服务及具体中间件的录制实现（如 LoggerNode、MonitorNode、ParameterNode、RecorderNode 等）归入后续扩展层（ext），不属于本 Spec 范围。
 
 #### S07.2 Log
@@ -263,16 +259,15 @@ ctx.unlisten(id);
 | --- | --- |
 | 进程内共享 | 当前进程内所有 Node 共用同一套 Trace 采集后端与信号空间，不按 Node 独立维护采集实例；支持多线程并发写入 |
 | 数据格式与时间戳 | 每条采集记录包含信号名、结构化数值及统一可关联的时间戳 |
-| 信号查询 | 提供本地接口支持运行期查询当前进程已注册的信号列表及元信息 |
-| 采集控制 | 支持通过启动配置或运行期本地接口按信号名/前缀动态启停与筛选采集（供进程内或后续 `ext` 调用） |
-| Sink 输出与扩展 | - **默认 Sink**：通信无关的本地 Sink，默认写入当前 Session 的 `trace/` 目录<br>- **扩展 Sink**：上层 Node 直接调用 Trace 库原生接口追加、替换或关闭 Sink，Runtime Core 不封装这些操作 |
+| 采集配置 | 默认全采、不限频。启动时可设置总开关、按完整信号名筛选并配置采集间隔。运行期间配置保持不变 |
+| Sink 输出与扩展 | 默认写入当前 Session 的 `trace/` 目录。上层 Node 可直接调用 Trace 库的 `addSink()` 和 `removeSink()` 增删输出，Runtime Core 不封装这些操作 |
 
 #### S07.4 Record 对接支撑
 
 具体录制后端（如 rosbag2/MCAP）与通信数据录制归入扩展层（ext）；本 Framework 仅预留以下跨模块协作支撑与约定：
 
 - **存储目录支撑**：Runtime Core 在当前 Session 下提供 `record/` 子目录，供上层录制扩展统一落盘，使同一次运行的 `config/`、`log/`、`trace/`、`monitor/`、`record/` 归档在同一 Session 目录内。
-- **状态联动协作**：不将录制状态硬编码进 Core；上层录制扩展与业务 Node / Monitor 通过 Dynamic Context 机制传递约定的录制状态（如布尔键 `recording`），在录制启停时同步触发回调（例如录制期间按需开启详细 Trace 或 Monitor 事件采集）。
+- **状态联动协作**：上层录制扩展通过 Dynamic Context 传递约定的录制状态（如布尔键 `recording`），在录制启停时同步触发回调。Core 不硬编码录制状态。
 
 #### S07.5 Parameter
 
@@ -281,24 +276,17 @@ ctx.unlisten(id);
 | 功能 | 预期行为 |
 | --- | --- |
 | 参数声明 | 按模块/Node 命名空间声明参数名、数据类型（如 `bool`、`int`、`double`、`string` 及数组）、默认值及校验规则 |
-| 参数加载 | 仅加载 `active_param_file`。活动文件不存在时，从只读的 `default_param_file` 复制初始化。两者都不存在时使用代码默认值。应用前校验类型与范围，非法配置明确报错 |
+| 参数加载 | 仅加载活动文件。活动文件不存在时从出厂文件复制，两者都不存在时使用代码默认值。忽略未知键，类型转换由 Param 执行，业务范围由前置 Hook 校验。加载失败时保留已写入的值，跳过全部 Node 的 `start()` |
 | 本地缓存读取 | 提供线程安全、低开销的读取接口，供算法主循环高频访问 |
-| 参数查询 | 提供本地接口枚举参数列表、当前生效值及元信息（供 `session/config/` 快照留档、调试及后续 `ext` 使用） |
-| 运行期修改 | 提供本地接口动态修改参数；修改前强制校验（失败则拒绝并保持原值），成功后触发变更通知回调（生效语义见 Design T10） |
+| 参数查询 | 通过 `Root::describe` 查询参数树的默认值、当前值、只读和易失属性，用于启动快照和调试 |
+| 运行期修改 | `Root::set` 忽略未知键，拒绝写入只读参数。批量写入允许部分成功，任一项失败则返回 `false`，已成功项保留。有成功写入的参数包触发已注册的后置 Hook |
 | 持久化保存 | 仅在显式保存时将当前可持久化参数写入 `active_param_file`，跨 Session 保留 |
 
 #### S07.6 Monitor
 
-本节定义 Monitor 的顶层核心能力、与 Runtime 的集成约束及采集域范围；面向系统工程师的性能与实时性分析细项（原 P01–P09）及具体采集实现方案归入 Monitor 专项设计（见 Design T11）。
+Runtime 负责 Monitor 的 `init()` 和 `fini()`，通过 Context 提供 `monitor_dir`，并允许 Monitor 查询 Node 状态和线程快照。`monitor` 配置可省略或为空对象。
 
-| 功能 | 预期行为 |
-| --- | --- |
-| 分层采集模式 | 支持**常驻低开销统计**（默认开启聚合指标）与**按需详细事件采集**（排障时按需开启）；采集范围、权限及开销按目标平台确定 |
-| Runtime 元数据接入 | 通过 Runtime 内部查询回调获取 Node 状态和线程快照，实现采集数据的进程内归因。Monitor 或上层 Node 可按需判断调度属性漂移并告警 |
-| 采集控制 | 支持通过启动配置及运行期本地接口动态启停或切换采集项（供进程内或后续 `ext` 调用） |
-| Sink 输出与扩展 | 采集指标与事件携带统一可关联的时间戳，通过统一 Sink 接口输出：<br>- **默认 Sink**：通信无关的本地 Sink，默认写入当前 Session 的 `monitor/` 目录<br>- **扩展 Sink**：上层 `ext` 可按需追加、替换或关闭 Sink |
-
-监控采集域：
+M01–M07 仅为候选需求，具体范围及实现留待 Monitor 专项设计（T11），不纳入当前验收。
 
 | 编号 | 采集域 | 主要采集指标或数据 | 采集方式（侵入性） |
 | --- | --- | --- | --- |

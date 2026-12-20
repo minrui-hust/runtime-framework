@@ -62,8 +62,8 @@ class ThreadManager {
 
 构造时只绑定 Context。由 [Runtime](runtime.md#2-启动与运行流程) 统一调用 `init` 和 `fini`，Node 通过 `thread()` 使用线程服务。
 
-- 步骤 4：`init(config_)` 从 `cfg.thread` 加载框架线程、业务线程配置和外部线程匹配规则，初始化线程表并登记主线程。失败时自行回滚并返回 `false`。
-- ThreadManager 不创建扫描线程。Runtime 可通过友元权限调用私有接口 `refresh()`，业务 Node 不能直接调用。扫描驱动方和周期待定。
+- 步骤 4：`init(config_)` 从 `cfg.thread` 加载主线程、业务线程配置和外部线程匹配规则，初始化线程表并登记主线程。失败时自行回滚并返回 `false`。
+- 步骤 12：Runtime 主线程在[事件循环](runtime.md#主线程事件循环)中每秒调用一次私有接口 `refresh()`，退出循环后停止扫描。ThreadManager 不创建扫描线程，业务 Node 不能直接调用 `refresh()`。
 - 步骤 17：`fini()` 清理线程表和配置资源。业务线程已在步骤 13 回收。启动失败时，仅对已成功初始化的 ThreadManager 调用 `fini()`。
 
 ## 2. createThread
@@ -80,7 +80,7 @@ worker_ = runtime_->thread().createThread(name(), "worker", fn);
 3. 新线程取得 TID，设置 OS 名称（逻辑名截断至 15 字节），应用调度属性并登记到线程表。创建与扫描协调，避免扫描将新线程误判为外部线程。
 4. 创建方等待新线程通过 promise 回报初始化结果。初始化成功后新线程即可执行 `fn()`，不保证晚于 `createThread()` 返回。若初始化失败，新线程跳过 `fn()`，记录配置错误和退出时间，ThreadManager 在调用线程中先 `join()` 再抛出异常。
 
-参数校验、操作系统创建线程或线程初始化失败时，异常应包含 Node 实例名、线程名和失败原因。Node 将异常向上传递，由 Runtime 记录并按[失败回滚流程](runtime.md#4-失败回滚与超时)有序关闭（退出码 `5`）。业务函数自身抛出的异常由线程入口捕获并请求 Runtime 关闭，线程退出时记录 `exit_ns`。
+参数校验、操作系统创建线程或线程初始化失败时，异常应包含 Node 实例名、线程名和失败原因。Node 将异常向上传递，由 Runtime 记录并按[失败回滚流程](runtime.md#4-失败回滚)有序关闭（退出码 `5`）。业务函数自身抛出的异常由线程入口捕获并请求 Runtime 关闭，线程退出时记录 `exit_ns`。
 
 Node 在 `stop()` 中通知工作线程退出并唤醒等待者，在 `join()` 中对每个 `joinable()` 的线程调用 `join()`。部分启动失败时同样回收此前已创建的线程。
 
@@ -92,6 +92,7 @@ Node 在 `stop()` 中通知工作线程退出并唤醒等待者，在 `join()` �
 
 ```json
 {
+  "nodes": { "control": { "type": "ControlNode" } },
   "thread": {
     "external": [
       { "match": "dds[.].*", "owner": "shared/dds", "cpus": [0, 1] }
@@ -100,17 +101,19 @@ Node 在 `stop()` 中通知工作线程退出并唤醒等待者，在 `join()` �
 }
 ```
 
-外部线程首次匹配后才应用调度策略、实时优先级、nice 和 CPU 亲和性。两次扫描之间创建并退出的线程可能无法发现。
+线程表内部用 TID 和 `/proc/self/task/<tid>/stat` 第 22 字段 `starttime`（自系统启动以来的时钟滴答数）识别线程实例。主线程和受管线程登记时也记录该值。两次扫描之间创建并退出的线程可能无法发现。
 
 每次调用 `refresh()` 执行一轮扫描：
 
-1. 枚举 `/proc/self/task/*`，读 `comm`。
-2. 跳过受管线程和 Runtime 内部线程。首次发现外部线程时，按上述规则匹配 `comm`（ECMAScript 正则），首条命中即登记为 `kRuleMatched` 并应用属性（失败时写入 `config_error` 并记 ERROR）；均不命中登记为 `kUnregistered`、owner `unknown`，保留原调度属性，不告警。
-3. 已登记 TID 消失：若 `exit_ns` 仍为 0，记录本次发现退出的时间。已退出条目保留 60 秒后从表中移除。
+1. 枚举 `/proc/self/task/*`，读取 `starttime` 和 `comm`。若同一 TID 的 `starttime` 与存活记录不同，按第 3 步结束旧记录，将当前线程作为新实例登记并按来源处理，不沿用旧归属或配置。读取失败时跳过本轮对该线程的匹配和配置。
+2. 对新发现的外部线程和所有仍为 `kUnregistered` 的存活线程，每轮都用最新的 `comm` 按顺序匹配规则（ECMAScript 正则）。
+   - 未命中时标记为 `kUnregistered`，归属为 `unknown`，保留原调度属性，不告警。下一轮继续匹配。
+   - 首次命中时按第一条命中规则确定归属，标记为 `kRuleMatched`，应用一次调度属性。配置失败时写入 `config_error` 并记 ERROR。后续扫描不再对该线程重新匹配或重复配置。
+3. 已登记的 TID 消失或被复用时，若旧记录的 `exit_ns` 仍为 0，记录本次发现退出的时间。已退出条目保留 60 秒，不参与存活线程查找。
 4. 读取所有存活线程的实际属性（`sched_getscheduler`、`sched_getparam`、`getpriority`、`sched_getaffinity`），写入 `actual`。
 
 ### 3.2 线程快照
 
 `getThreadInfo()` 返回全进程线程表的只读快照副本，包含归属、名称、TID、来源、生命周期、配置错误、期望属性和最近一次读取的实际属性。查询不触发扫描或调度变更。
 
-ThreadManager 不判断或纠正属性漂移。Monitor 或上层 Node 根据快照按需检测和告警。
+ThreadManager 不判断或纠正属性漂移。

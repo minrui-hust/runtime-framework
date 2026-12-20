@@ -40,7 +40,7 @@ class Node {  // 仅展示 Runtime 相关接口，省略基类
 | `init(Runtime&)` | 将传入的 Runtime 地址保存到 `runtime_`，返回 `true` |
 | `start()`、`stop()`、`join()`、`fini()` | 不执行额外操作，返回 `true` |
 
-**初始化约定**。托管和独立运行均由调用方提供 Runtime，每个实例只调用一次 `init(Runtime&)`。重写时，派生类须先调用直接基类的 `init(runtime)`，成功后再执行业务初始化，失败则返回 `false`。构造期间不可访问 Runtime。调用方保证 Runtime 的生命周期覆盖 Node。失败回滚见 [Runtime · 失败回滚与超时](runtime.md#4-失败回滚与超时)。
+**初始化约定**。托管和独立运行均由调用方提供 Runtime，每个实例只调用一次 `init(Runtime&)`。重写时，派生类须先调用直接基类的 `init(runtime)`，成功后再执行业务初始化，失败则返回 `false`。构造期间不可访问 Runtime。调用方保证 Runtime 的生命周期覆盖 Node。失败回滚见 [Runtime · 失败回滚](runtime.md#4-失败回滚)。
 
 Node 访问 Runtime、创建线程及读写状态的辅助接口暂不规定。
 

@@ -22,11 +22,11 @@ class Logger {
 ```
 
 - `init`（[Runtime 步骤 5](runtime.md#2-启动与运行流程)）：从 `ctx_.getProcessInfo().log_dir` 读取输出目录，按 `cfg.log` 配置初始等级和默认 Sink，初始化 Log 库。失败时清理已申请的资源并返回 `false`，Runtime 向 stderr 报错并返回退出码 `4`。
-- `fini`（步骤 16）：所有 Node 清理完成、Runtime 内部线程停止后，刷盘并关闭 Log 库。
+- `fini`（步骤 16）：所有 Node、Monitor 和 Tracer 清理完成后，刷盘并关闭 Log 库。
 
 调用方直接使用 Log 库原生宏和接口写日志、按需附带模块或 Node 标签、查询或修改全局等级。上层 Node 直接通过 Log 库追加、替换或关闭 Sink。Logger 不维护线程标签，也不封装这些操作。
 
-### 启动配置（草案）
+### 启动配置
 
 | 配置项 | 默认值 | 含义 |
 | --- | --- | --- |

@@ -11,20 +11,19 @@
 | 进程生命周期 | 每个进程只允许成功初始化一次。`init()` 成功后才能采集。调用 `fini()` 前停止新采集并等待在途调用返回，关闭后不能重新初始化。 |
 | 信号命名 | 同一调用点可传入不同实例的信号名。需要独立记录和限频的信号使用不同名称，例如 `front/imu` 和 `rear/imu`。 |
 | 名称生命周期 | 线程缓存用 `std::string` 持有名称，支持临时拼接的字符串。名称只需在本次查找期间有效。 |
-| 线程归属 | 同一信号只由一个线程采集。不同信号可以在不同线程并发采集。 |
 | 数据所有权 | 传入的数据必须能生成独立快照。含引用或借用内存的对象须先转为自持有的值，见[数据快照与类型擦除](#34-数据快照与类型擦除)。 |
 | 重入 | 采集表达式不得重入 Tracer。序列化函数、Sink 方法及框架调用的用户析构函数不得调用 `init`、`fini`、`addSink`、`removeSink` 或 `Tracer::stat()`，避免与持锁等待的管理线程互相阻塞。 |
 
-同一线程内，同名信号共用限频状态。框架不检查线程归属，跨线程使用同名信号会分别限频。每个线程缓存见过的信号名，避免把帧号、时间戳等持续变化的值拼入名称。
+同一线程内，同名信号共用限频状态。跨线程使用同名信号时各自限频。每个线程缓存见过的信号名，避免把帧号、时间戳等持续变化的值拼入名称。
 
 ### 1.1 业务采集接口
 
-`<trace/trace.h>` 提供采集宏 `TRACE(name, data)`，无返回值。
+`<trace/trace.h>` 提供采集宏 `TRACE(name, ...)`，至少传一个数据参数，无返回值。单个值保留原格式，多个值按参数位置编码为一个数组，共用一个时间戳。例如 `TRACE("battery", 24.5, 3.2)` 的 `data` 为 `[24.5, 3.2]`。`TRACE_EVENT(msg)` 等价于 `TRACE("_evt", (msg))`。
 
 - 总开关关闭时直接返回，不求值 `name` 和 `data`。启用时按完整信号名匹配，空名称跳过。
 - 采集间隔由[启动配置](#14-启动配置)中的 `items.<name>.interval_ms` 指定，缺省或为零时不限频。
 - 首次符合采集范围的调用立即放行。之后仅在调用时检查间隔，不启动定时器或补采。
-- 信号未启用或间隔未到时，不求值 `data`。放行后在调用线程求值一次并生成[快照](#34-数据快照与类型擦除)。
+- 信号未启用或间隔未到时，不求值 `data`。放行后在调用线程对每个参数各求值一次，求值顺序遵循 C++ 函数调用规则，随后生成[快照](#34-数据快照与类型擦除)。
 - `data` 求值抛出的异常由调用方处理，框架不捕获，也不计入 `dropped`。
 
 框架在选中后、求值 `data` 前自动记录采集时间。需要保留传感器测量时间等业务时间时，由业务对象自行携带。
@@ -243,7 +242,7 @@ Tracer 线程将记录逐条写入 MessagePack 缓冲区，分发前补齐数组
 ```mermaid
 flowchart TD
     subgraph App["业务线程"]
-        Call["TRACE(name, data)"] --> Check{"信号启用且满足采集间隔？"}
+        Call["TRACE(name, ...)"] --> Check{"信号启用且满足采集间隔？"}
         Check -->|否| Skip["返回，不求值 data"]
         Check -->|是| Snapshot["记录时间戳，求值 data 并保存快照"]
     end
@@ -456,7 +455,7 @@ public:
 
         bool shouldTrace();
 
-        template<class T> void submit(T&& data) const noexcept;
+        template<class... Args> void submit(Args&&... args) const noexcept;
     };
 
     bool enabled() const noexcept { return enabled_; }
@@ -476,13 +475,15 @@ private:
 `shouldTrace()` 读取一次系统时间。首次采集、达到间隔或当前时间早于 `last` 时放行，并用当前时间更新 `last`。不限频时每次都更新。`submit()` 直接将 `last` 复制到 `Record::stamp`，无需再次读时钟。组批超时仍使用单调时钟。
 
 ```cpp
-#define TRACE(signal, data)                                                  \
-    do {                                                                     \
-        static auto& trace_instance_ = ::trace::Tracer::getInstance();        \
-        if (!trace_instance_.enabled()) break;                               \
-        auto& trace_item_ = trace_instance_.getItem((signal));                \
-        if (trace_item_.shouldTrace()) trace_item_.submit((data));           \
-    } while (false)
+#define TRACE(signal, ...)                                         \
+  do {                                                             \
+    static auto& trace_instance_ = ::trace::Tracer::getInstance(); \
+    if (!trace_instance_.enabled()) break;                         \
+    auto& trace_item_ = trace_instance_.getItem((signal));         \
+    if (trace_item_.shouldTrace()) trace_item_.submit(__VA_ARGS__);\
+  } while (false)
+
+#define TRACE_EVENT(msg) TRACE("_evt", (msg))
 
 namespace trace {
 bool Tracer::TraceItem::shouldTrace() {
@@ -531,31 +532,18 @@ Tracer::TraceItem Tracer::createItem(const std::string& name) {
     return item;
 }
 
-template<class T>
-void Tracer::TraceItem::submit(T&& data) const noexcept {
-    try {
-        using U = std::remove_reference_t<T>;
-        using V = std::decay_t<T>;
-        std::unique_ptr<Value> value;
-        if constexpr (std::is_array_v<U> &&
-                      (std::is_same_v<V, char*> || std::is_same_v<V, const char*>)) {
-            constexpr auto N = std::extent_v<U>;
-            const auto len = data[N - 1] == '\0' ? N - 1 : N;
-            value = std::make_unique<ValueT<std::string>>(std::string(data, len));
-        } else if constexpr (std::is_same_v<V, std::string_view>) {
-            value = std::make_unique<ValueT<std::string>>(std::string(data));
-        } else {
-            static_assert(!std::is_pointer_v<V> && !std::is_array_v<U>,
-                          "TRACE requires an owning value");
-            value = std::make_unique<ValueT<V>>(std::forward<T>(data));
-        }
-        if (!tracer.enqueue(Record{std::string(name), *last, std::move(value)})) {
-            tracer.dropped_.fetch_add(1, std::memory_order_relaxed);
-        }
-    } catch (...) {
-        tracer.dropped_.fetch_add(1, std::memory_order_relaxed);
-    }
+template <class... Args>
+void Tracer::TraceItem::submit(Args&&... args) const noexcept {
+  try {
+    auto value = detail::makeValue(detail::snapshot(std::forward<Args>(args))...);
+    if (tracer.enqueue(Record{std::string(name), *last, std::move(value)}))
+      return;
+  } catch (...) {
+    // Snapshot and enqueue failures both drop one record.
+  }
+  tracer.dropped_.fetch_add(1, std::memory_order_relaxed);
 }
+
 }  // namespace trace
 ```
 
@@ -573,8 +561,9 @@ struct Value {
 
 template<class T>
 struct ValueT final : Value {
-    template<class U>
-    explicit ValueT(U&& value) : data(std::forward<U>(value)) {}
+    template<class U, class... Rest>
+    explicit ValueT(U&& first, Rest&&... rest)
+        : data(std::forward<U>(first), std::forward<Rest>(rest)...) {}
 
     bool pack(Batch& batch) const override {
         return msgpack::pack(batch, data);
@@ -590,7 +579,7 @@ struct Record {
 };
 ```
 
-调用方实例化 `ValueT<T>`，构造时只保存值。Tracer 线程通过 `Value::pack` 调用具体类型的编码函数。`Batch` 本身实现 msgpack 输出流，`write()` 直接追加到批次缓冲区，`written()` 返回已写字节数。禁止将业务回调、局部引用或借用缓冲区直接放进队列。
+`detail::snapshot` 逐个处理参数，将借用的字符串复制为 `std::string`。`detail::makeValue` 为单个值构造 `ValueT<T>`，为多个值构造 `ValueT<std::tuple<...>>`。Tracer 线程通过 `Value::pack` 调用具体类型的编码函数。`Batch` 本身实现 msgpack 输出流，`write()` 直接追加到批次缓冲区，`written()` 返回已写字节数。禁止将业务回调、局部引用或借用缓冲区直接放进队列。
 
 | 现有调用中的数据 | 快照要求 |
 | --- | --- |
@@ -720,15 +709,16 @@ class Batch {
 | 下标 | 字段 | 含义 |
 | --- | --- | --- |
 | 0 | `name` | 字符串形式的信号名 |
-| 1 | `stamp` | 采集时的系统时间，按 `stamp_ns / 1e9` 计算 Unix 秒。能用 float32 精确表示时写 float32，否则写 float64 |
+| 1 | `stamp` | 采集时的 Unix 纳秒数（`int64_t`），直接按 MessagePack 整数编码，保留原始纳秒值 |
 | 2 | `data` | 一个完整的 MessagePack 值。业务需要测量时间时自行携带 |
 
 `TRACE("event", "takeoff")` 是普通字符串信号，沿用相同的采集和输出规则。
 
 ```json
 [
-  ["position", 123.456, {"x": 1.0, "y": 2.0, "z": 3.0}],
-  ["event", 123.457, "takeoff"]
+  ["position", 123456000000, {"x": 1.0, "y": 2.0, "z": 3.0}],
+  ["event", 123457000000, "takeoff"],
+  ["battery", 123458000000, [24.5, 3.2]]
 ]
 ```
 
@@ -843,6 +833,7 @@ test/
 
 | 验证点 | 可观察结果 |
 | --- | --- |
+| 多参数采集 | 验证单值格式、多个参数的位置与共享时间戳、跨线程独立限频及 `TRACE_EVENT` 的信号名 `_evt` |
 | 采集语义 | 用带计数器的 `getPose()` 验证总开关关闭、信号被过滤或间隔未到时调用次数为零。放行时只调用一次，采集时间戳不晚于函数开始时间 |
 | 名单筛选 | 空名单允许全部。非空白名单以外的信号、同时命中两份名单的信号都不采集。仅设置 `items` 不会放行被排除的信号 |
 | 异常与计数 | `data` 抛出异常时调用方能捕获，记录不入队且 `dropped` 不变。快照构造抛异常、入队抛异常或队满时，调用方正常返回，`dropped` 各增加一次 |

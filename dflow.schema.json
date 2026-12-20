@@ -13,8 +13,14 @@
       "minLength": 1
     },
     "name": {
-      "description": "进程名，用于运行目录和进程锁。省略时取配置文件名去掉最后一个扩展名。",
+      "description": "进程名。省略时取配置文件名去掉最后一个扩展名。",
       "$ref": "#/$defs/name"
+    },
+    "mode": {
+      "description": "Node 创建线程时若未匹配到配置，dev 沿用原生线程调度属性，strict 抛出异常。",
+      "type": "string",
+      "enum": ["dev", "strict"],
+      "default": "dev"
     },
     "libraries": {
       "description": "按顺序加载的业务共享库。省略时只使用编译期链接的类型。",
@@ -54,8 +60,8 @@
       "type": "object",
       "properties": {
         "framework": {
-          "description": "Runtime 内部线程调度配置。",
-          "type": "object"
+          "description": "Runtime 主线程调度配置。",
+          "$ref": "#/$defs/threadAttributes"
         },
         "nodes": {
           "description": "按 Node 实例名和线程逻辑名配置调度属性。实例必须在顶层 nodes 中声明。",
@@ -71,7 +77,7 @@
             },
             "additionalProperties": {
               "description": "该线程的调度属性。",
-              "type": "object"
+              "$ref": "#/$defs/threadAttributes"
             }
           }
         },
@@ -79,15 +85,35 @@
           "description": "按顺序匹配 OS 线程名的外部线程规则。",
           "type": "array",
           "items": {
-            "type": "object"
+            "$ref": "#/$defs/externalThread"
           }
         }
       },
       "additionalProperties": false
     },
     "log": {
-      "description": "日志配置预留，具体字段待定。",
-      "type": "object"
+      "description": "进程级日志配置。",
+      "type": "object",
+      "properties": {
+        "level": {
+          "description": "初始日志等级。",
+          "type": "string",
+          "enum": ["DEBUG", "INFO", "WARN", "ERROR", "FATAL"],
+          "default": "INFO"
+        },
+        "max_file_size_mb": {
+          "description": "单个日志文件大小上限（MB），达到上限后新建文件。",
+          "type": "integer",
+          "minimum": 1,
+          "default": 100
+        },
+        "console": {
+          "description": "是否同时输出到终端。",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
     },
     "trace": {
       "description": "Linux Trace 启动配置。省略时默认全采，不限制采集间隔。",
@@ -196,12 +222,76 @@
       "additionalProperties": false
     },
     "monitor": {
-      "description": "监控配置预留，具体字段待定。",
-      "type": "object"
+      "description": "预留监控配置，可省略或提供空对象。",
+      "type": "object",
+      "default": {},
+      "additionalProperties": false
     }
   },
   "additionalProperties": false,
   "$defs": {
+    "scheduling": {
+      "description": "只应用显式配置的调度属性。省略策略时按线程实际策略校验。",
+      "type": "object",
+      "properties": {
+        "policy": {
+          "description": "Linux 调度策略。",
+          "enum": ["SCHED_OTHER", "SCHED_BATCH", "SCHED_IDLE", "SCHED_FIFO", "SCHED_RR"]
+        },
+        "priority": {
+          "description": "实时优先级，仅适用于 SCHED_FIFO 和 SCHED_RR。",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 99
+        },
+        "nice": {
+          "description": "Nice 值，仅适用于 SCHED_OTHER 和 SCHED_BATCH。",
+          "type": "integer",
+          "minimum": -20,
+          "maximum": 19
+        },
+        "cpus": {
+          "description": "允许线程运行的在线 CPU 编号。",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "integer", "minimum": 0 }
+        }
+      },
+      "dependentSchemas": {
+        "priority": {
+          "properties": { "policy": { "enum": ["SCHED_FIFO", "SCHED_RR"] } },
+          "not": { "required": ["nice"] }
+        },
+        "nice": {
+          "properties": { "policy": { "enum": ["SCHED_OTHER", "SCHED_BATCH"] } }
+        }
+      }
+    },
+    "threadAttributes": {
+      "$ref": "#/$defs/scheduling",
+      "unevaluatedProperties": false
+    },
+    "externalThread": {
+      "$ref": "#/$defs/scheduling",
+      "required": ["match", "owner"],
+      "properties": {
+        "match": {
+          "description": "按 ECMAScript 正则整串匹配 OS 线程名。",
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "description": "已部署的 Node 实例名或 shared/<名称>。",
+          "type": "string",
+          "oneOf": [
+            { "$ref": "#/properties/nodes/propertyNames" },
+            { "pattern": "^shared/[^/\\s]+$" }
+          ]
+        }
+      },
+      "unevaluatedProperties": false
+    },
     "name": {
       "description": "进程名或 Node 实例名。以小写字母开头，最长 32 个字符。",
       "type": "string",
@@ -232,13 +322,13 @@
       "type": "object",
       "properties": {
         "directory": {
-          "description": "运行目录根路径。相对路径基于部署文件所在目录。",
+          "description": "会话根目录，不追加进程名。相对路径基于部署文件所在目录。同一根目录只允许一个实例运行。",
           "type": "string",
           "minLength": 1,
           "default": "./runtime"
         },
         "max_sessions": {
-          "description": "保留的会话数量，包含当前会话。活动会话和持久化目录不参与清理。",
+          "description": "保留的会话数量，包含当前会话。仅清理符合会话命名规则的历史会话真实子目录。",
           "type": "integer",
           "minimum": 1,
           "default": 10
