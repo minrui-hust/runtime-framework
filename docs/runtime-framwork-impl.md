@@ -77,7 +77,7 @@ classDiagram
 | --- | --- | --- | --- |
 | 旧应用自行驱动 | 原应用 | 传入含 `top` 的配置对象，构造时创建根 Module，直接调用虚函数 `init()` | 沿用原线程和参数路径，`runtime_` 为空 |
 | 移交外部节点 `run(std::move(node))` | 调用者 | 传入尚未初始化的实例，Runtime 接管所有权并执行五阶段生命周期 | 沿用传入的运行配置及默认值，Runtime 在返回前销毁实例 |
-| 组合部署 `run()` | Runtime | 按部署配置创建并持有实例。普通节点自行读取配置路径。数据流节点由注册创建函数先读取 JSON，再调用原构造函数 | Runtime 按实例名挂载新版参数包，统一加载后再启动 |
+| 组合部署 `run()` | Runtime | 按部署配置创建并持有实例。Runtime 在构造前统一解析业务 JSON，省略路径时传入 null | Runtime 按实例名挂载新版参数包，统一加载后再启动 |
 
 混合运行时，两种来源的节点可以共存，外部节点先登记。Runtime 通过 `NodeBase&` 调用 `init(Runtime&)`。`Node` 的带参重载先保存 Runtime，再虚调用一次原有 `init()` 并返回其结果。后续沿用 `start/stop/join/fini`。已有派生类无需感知重载。旧线程仍由节点自己回收，只有通过 ThreadManager 创建的线程能保证在业务执行前应用调度属性。
 
@@ -102,8 +102,6 @@ dflow/
 │   └── runtime/                   # 各组件的 .h 与 .cpp 同目录
 │       ├── runtime.h
 │       ├── runtime_config.h        # 配置读取、校验、默认值和路径解析
-│       ├── node_registry.h         # 查询注册类型和创建函数
-│       ├── config_file.h           # 框架读取普通配置文件的内部函数
 │       ├── context.h
 │       ├── session_manager.h
 │       ├── thread_manager.h
@@ -194,10 +192,10 @@ dmd_autoware/
 
 ### 第四步　实现节点注册与部署校验
 
-- [ ] 在 `test/runtime/registry/` 构建两个小型业务共享库，覆盖同类型多实例、节点与模块同名、同类重复注册、未注册类型和构造抛异常。
+- [ ] 在 `test/runtime/registry/` 构建两个小型业务共享库，覆盖同类型多实例、节点与模块同名、同类重复注册、未注册类型和构造抛异常。验证主程序与隐藏符号的插件均能查询到三类注册结果。
 - [ ] 在 `dflow/node_base.h`、`dflow/module.h`、`dflow/utils.h` 和对应实现中接入注册逻辑。Module 和 NodeBase 在继承 Component 的同时分别继承 `EnableFactory<Module>` 和 `EnableFactory<NodeBase>`，通过 `using` 消除歧义。普通组件沿用 `EnableFactory<Component>`。节点创建函数返回 `std::unique_ptr<NodeBase>`。主程序和插件共用 `libdflow.so` 中的注册存储，防止转换失败时泄漏对象。
-- [ ] 在 `dflow/runtime/runtime_config.h/.cpp` 集中实现部署文件解析、默认进程名、相对路径解析和配置校验。保留原始文件用于快照。业务配置仍按第 2.3 节分流。
-- [ ] Runtime 在 Session 和日志就绪后调用 `loadLibraries()`，按 `libraries` 顺序加载共享库，通过 `node_registry.h/.cpp` 检查注册冲突和节点类型。保留编译期链接路径。业务库驻留至进程退出，避免后台序列化或析构时访问失效代码。
+- [ ] 在 `dflow/runtime/runtime_config.h/.cpp` 集中实现部署文件解析、默认进程名、相对路径解析和配置校验。保留原始文件用于快照。业务 JSON 在创建节点时读取。
+- [ ] Runtime 在 Session 和日志就绪后调用 `loadLibraries()`，按 `libraries` 顺序加载共享库，检查工厂注册冲突。仅 `--check` 预先查询节点类型是否已注册。保留编译期链接路径。业务库驻留至进程退出，避免后台序列化或析构时访问失效代码。
 - [ ] 在 `test/runtime/deployment.cpp` 用 [Schema](../dflow.schema.json) 的正反样例核对字段、默认值和边界。另测重复实例键、无效正则、离线 CPU、未知线程归属和缺失共享库。重复键须在 JSON 对象覆盖旧值前识别。
 
 **验收**　`registry_` 和 `deployment_` 通过。从另一工作目录启动仍能定位业务库并解析节点配置路径。部署检查不构造节点、不读取节点业务配置、不创建 Session。错误包含字段路径及相关库名、类型或实例名。
@@ -230,10 +228,10 @@ dmd_autoware/
 
 ### 第七步　贯通 Runtime 和独立运行
 
-- [ ] 在 `test/runtime/lifecycle.cpp` 用两个可注入失败的 `NodeBase` 派生测试节点记录调用顺序和 NodeState。分别模拟首个线程创建前失败和部分线程创建后失败，确认节点只回收实际创建的线程。在 `test/runtime/shutdown.cpp` 由父进程发送信号并校验退出码。各用例设置测试超时，避免回归时卡住测试进程。
+- [ ] 在 `test/runtime/lifecycle.cpp` 用两个可注入失败的 `NodeBase` 派生测试节点记录调用顺序，通过公开的 `state()` 验证生命周期状态和跨线程读取。分别模拟首个线程创建前失败和部分线程创建后失败，确认节点只回收实际创建的线程。在 `test/runtime/shutdown.cpp` 由父进程发送信号并校验退出码。各用例设置测试超时，避免回归时卡住测试进程。
 - [ ] 在 `dflow/runtime/runtime.h/.cpp` 实现唯一的构造函数 `explicit Runtime(const Config& cfg = Config::object())`、`int run(std::unique_ptr<NodeBase> node = nullptr)`、`stop()` 及 `context()/thread()/param()`。构造时保存配置、建立组件引用并创建 `eventfd`。全部场景共用[同一套主流程](design/runtime.md#2-启动与运行流程)。
 - [ ] 先登记外部实例，再按实例名字典序创建配置中的节点，登记全部 NodeInfo 后逐个挂载参数包。NodeBase 在生命周期回调前后更新自身状态。逐个 `init(Runtime&)`，统一 `load()` 一次，随后逐个 `start()`。外部实例不经过工厂，允许同时配置其他节点。
-- [ ] 创建后台线程前屏蔽 `SIGINT/SIGTERM/SIGHUP`。启动期间不检查退出请求。全部节点启动后，主线程在 `spin()` 中检查退出请求，用 `poll()` 等待 `signalfd` 和 `eventfd`，每秒刷新线程表。`stop(reason)` 记录非空原因并唤醒主线程，日志不可用时写入 stderr。完成清理后恢复信号掩码。覆盖启动期间收到信号、业务线程异常、重复停止请求与节点收尾并发三种情况。
+- [ ] 创建后台线程前屏蔽 `SIGINT/SIGTERM/SIGHUP`。启动期间不检查退出请求。全部节点启动后，主线程在 `spin()` 中检查退出请求，用 `poll()` 等待 `signalfd` 和 `eventfd`，等待 1000 ms 超时后刷新线程表。调用方自行记录退出原因，再调用 `stop()` 唤醒主线程。完成清理后恢复信号掩码。覆盖启动期间收到信号、业务线程异常、重复停止请求与节点收尾并发三种情况。
 - [ ] 按已进入的阶段逆序回滚。先停止新线程和新监听，等回调结束。对进入过 `start()` 的节点先全部 `stop()`，再全部 `join()`。结束参数访问后，对初始化成功的节点执行 `fini()`。最后依次清理 Monitor、Trace、线程管理、日志、Session 和信号描述符。清理失败时继续处理其他节点。无法确认线程退出时，禁止释放其依赖对象，按致命故障退出。
 - [ ] 在 `example/standalone/main.cpp` 演示 `runtime.run(std::move(node))`。复用第三步的旧派生类，验证带参入口仅调用一次无参虚函数，返回 `false` 时不调用 `start()`。验证传入的节点在返回前由 Runtime 销毁。
 
@@ -308,14 +306,14 @@ cmake --install build
 | 位置 | 当前职责 |
 | --- | --- |
 | `dflow/runtime/runtime_config.h/.cpp` | `RuntimeConfig::load()` 处理文件路径或内存对象，统一校验、补默认值并解析路径。文件原文保留给 Session。配置解析不加载业务库 |
-| `dflow/runtime/runtime.cpp` | 配置校验和信号初始化后，SessionManager 填写 ProcessInfo 并创建会话。启动日志后调用 `loadLibraries()`，便于追查缺库、注册冲突及未知类型。组件就绪后 `createNodes()` 只负责构造与登记 |
-| `dflow/runtime/node_registry.h/.cpp` | 显式实例化三类工厂，加载动态库、记录重复注册并检查节点类型。节点类型列表取自 `EnableFactory<NodeBase>`，不另存创建函数表 |
-| `dflow/node_base.h`、`dflow/node.cpp` | 注册创建函数根据继承关系选择参数。普通节点接收配置路径或空值，数据流节点在构造前由 `readFlowConfig()` 读取业务 JSON |
+| `dflow/runtime/runtime.cpp` | 配置校验和信号初始化后，SessionManager 填写 ProcessInfo 并创建会话。启动日志后调用 `loadLibraries()`，检查缺库和注册冲突。组件就绪后 `createNodes()` 构造并登记节点，遇到未知类型按构造失败回滚 |
+| `dflow/utils.h` | `EnableFactory` 按需隐式实例化，保留首次注册并记录冲突。CLI 直接调用 `NodeBase::RegisteredTypes()` 列举节点类型 |
+| `dflow/node_base.h`、`dflow/node.cpp` | 注册创建函数直接转发实例名和已解析的配置。数据流节点在构造时读取 `top` |
 | `app/dflow.cpp` | `--check` 和 `--list-nodes` 复用配置解析、加载和注册冲突检查。前者校验实例类型，后者列出已注册类型。两者均不创建节点或会话 |
 
-Runtime 内部按值保存 `detail::RuntimeConfig`。正常启动时 CLI 直接调用 `dflow::Runtime(file).run()`。`--check` 和 `--list-nodes` 不构造 Runtime，直接调用 `RuntimeConfig::load()` 和 `detail::loadLibraries()`。类型检查与列表输出由 CLI 选择，Runtime 无需公开配置或增加查询接口。
+Runtime 内部按值保存 `detail::RuntimeConfig`。正常启动时 CLI 直接调用 `dflow::Runtime(file).run()`。`--check` 和 `--list-nodes` 不构造 Runtime，直接调用 `RuntimeConfig::load()` 和 `detail::loadLibraries()`。加载失败时返回错误信息，正常运行写入 Session 日志，CLI 检查和列表命令写入 stderr。Runtime 无需公开配置或增加查询接口。
 
-**回归验证**　`test/runtime/mixed.cpp` 验证外部节点与配置节点共同运行、重名拒绝、缺库或未知类型时保留 Session，以及构造失败时的日志和锁释放。`test/runtime/deployment.cpp` 验证解析完成后注册表仍为空，显式加载后才能找到插件类型。`test/runtime/cli.py` 验证正常启动加载失败会切换 `current` 并留下错误日志，检查与列表命令不切换 `current`。配置引用未知类型时检查失败，列表命令仍可列出已注册类型。
+**回归验证**　`test/runtime/mixed.cpp` 验证外部节点与配置节点共同运行、重名拒绝、缺库或未知类型时保留 Session，以及未知类型和构造异常时的逆序销毁、日志和锁释放。`test/runtime/deployment.cpp` 验证解析完成后注册表仍为空，显式加载后才能找到插件类型。`test/runtime/cli.py` 验证正常启动加载失败会切换 `current` 并留下错误日志，检查与列表命令不切换 `current`。配置引用未知类型时检查失败，列表命令仍可列出已注册类型。
 
 ### 6.2 对调用者可见的差异
 
@@ -323,11 +321,11 @@ Runtime 内部按值保存 `detail::RuntimeConfig`。正常启动时 CLI 直接�
 | --- | --- | --- |
 | [外部实例与混合运行](design/runtime.md#2-启动与运行流程) | `run(std::move(node))` 先登记外部实例，再执行 `createNodes()`。外部实例不写入部署表，`NodeInfo.type` 留空，不通过编译器接口反推类型 | 同名在创建 Session 前返回 2。线程归属可引用两种来源的实例。外部参数包名须非空且不能含 `/` |
 | [配置校验](runtime-framework-design.md#131-json-schema) | `runtime_config.cpp` 读取部署文件时拒绝任一 JSON 对象中的重复键，避免解析器悄悄覆盖配置。纯内存配置无法恢复已经被覆盖的键 | 原设计只明确要求拒绝重复实例名。当前对其他字段也更严格。自带入口未预先解析的相对路径以执行 `run()` 时的工作目录为基准 |
-| [配置文件](design/parameter-manager.md#21-参数文件) | `readConfigFile` 非阻塞打开文件后检查同一文件描述符，避免启动时阻塞在没有写端的管道上 | 部署文件、框架读取的数据流 JSON 和参数文件须为普通文件。读取失败分别返回 2、2、4。普通业务节点自行读取的格式和方式不受影响 |
-| [Context 类型冲突](design/context.md#3-动态状态类型) | 冲突时记录 ERROR 并请求有序关闭。g3log 原生 FATAL 会直接终止进程，妨碍回滚 | 后续框架错误仍逐条记录，节点异常附实例名、阶段和异常原文 |
+| [配置文件](design/parameter-manager.md#21-参数文件) | 使用 `std::ifstream` 读取配置。部署快照和默认参数复制保留原文，节点配置和活动参数直接从流解析 | 部署文件、节点业务 JSON 和参数文件须为普通文件。读取失败分别返回 2、2、4。部署检查不读取节点业务文件 |
+| [Context 类型冲突](design/context.md#3-动态状态类型) | 冲突时记录 ERROR 并请求有序关闭。g3log 原生 FATAL 会直接终止进程，妨碍回滚 | 后续框架错误仍逐条记录，节点创建异常附实例名和类型，生命周期失败记录实例名和阶段 |
 | [Session 目录](design/session-manager.md#2-创建流程) | SessionManager 创建配置目录、写快照并切换 `current`。LogManager 和 Trace 初始化时各自创建输出目录，避免为关闭的功能建目录 | 输出目录不可写可能返回 4，且 `current` 已指向本次启动。历史目录按本地时间及数字后缀排序，时钟回拨可能改变清理顺序 |
 | [进程内再次启动](design/runtime.md#3-关闭顺序) | `Runtime::run` 使用进程级一次性标记。参数根借用节点参数包且首版不卸载，重复挂载可能访问失效对象 | 设计已限制每个进程只运行一次。代码额外规定即使第一次在挂载前失败，再调用任一 Runtime 的 `run` 也返回 5 |
-| [日志接入](design/log-manager.md#2-外部库验收要求) | 提供 `g3::activeLogWorker()`、`G3LOG_ERROR`、发送端时间和 TID。启动时注册等级，运行中只改原子开关，避免并发读写等级表 | Worker 指针只在日志运行期间有效。文件 Sink 按行输出，在分卷和关闭时检查刷新与关闭结果，未提供运行中显式刷盘接口 |
+| [日志接入](design/log-manager.md#2-外部库验收要求) | 提供 `g3::activeLogWorker()`、`ERROR` 等级、发送端时间和 TID。启动时注册等级，运行中只改原子开关，避免并发读写等级表 | Worker 指针只在日志运行期间有效。文件 Sink 按行输出，在分卷和关闭时检查刷新与关闭结果，未提供运行中显式刷盘接口 |
 | [进程版本](design/context.md#2-静态信息与状态归属) | 为支持脱离 Git 的源码包构建，顶层 CMake 暂定项目版本为 `1.0.0`。`--version` 打印该版本，`ProcessInfo.build_version` 优先取 `git describe`，缺失时回退到项目版本 | 当前两个值可能不同。`1.0.0` 为构建占位值，尚未发布 |
 | [旧工厂及 Node](runtime-framework-design.md#42-调整注册与创建逻辑) | 取消工厂注册时向标准输出打印类型名，保证 `--list-nodes` 输出可解析。旧 Node 根模块构造改用带检查的 JSON 访问和类型检查 | 旧程序少了注册打印。错误配置会在构造阶段抛异常，托管启动返回 2，避免把空指针留到初始化阶段 |
 
@@ -336,7 +334,7 @@ Runtime 内部按值保存 `detail::RuntimeConfig`。正常启动时 CLI 直接�
 | 位置 | 增加的实现 | 理由与边界 |
 | --- | --- | --- |
 | `dflow/runtime/runtime.h`、`dflow/node_base.h` | `nodes_` 按登记顺序持有节点。NodeBase 在私有入口中调用业务虚函数并维护 `state_` | Runtime 只编排阶段。节点依据当前状态执行适用的清理回调，派生类无需手动更新状态 |
-| `dflow/runtime/runtime.cpp`、`dflow/runtime/shutdown.cpp` | 启动错误码由各阶段直接返回，运行期错误记录日志并触发有序关闭，不改变退出码。`stop()` 仅打印可选原因并写入 `eventfd` | 描述符随 Runtime 构造和析构，无需保存请求内容或加锁。调用方保证 Runtime 对象在调用期间有效 |
+| `dflow/runtime/runtime.cpp` | 启动错误码由各阶段直接返回，运行期错误记录日志并触发有序关闭，不改变退出码。`stop()` 只写入 `eventfd` | 描述符随 Runtime 构造和析构，无需保存请求内容或加锁。调用方保证 Runtime 对象在调用期间有效 |
 | `cmake/schema.h.in`、`runtime_config.cpp` | 构建时嵌入随仓 Schema，校验器只实现当前配置使用的规则 | 减少运行时文件依赖。以后新增 Schema 关键字或调整约束时需同步校验器和反例测试，不能假定任意 Draft 2020-12 规则自动生效 |
 | `dflow/runtime/session_manager.h` | `init(cfg, original)` 增加可选的原始部署内容，缺省为空 | 复用已读取的字节，避免向业务 JSON 添加内部字段。保留单参数调用方式 |
 | `dflow/runtime/context.h/.cpp` | `State`、`Listener` 和线程局部回调深度，值与监听器通过共享指针保留到回调结束 | 同步回调在锁外执行。外部注销等待在途回调，回调内注销避免等待自己。没有增加通知线程 |
@@ -344,12 +342,12 @@ Runtime 内部按值保存 `detail::RuntimeConfig`。正常启动时 CLI 直接�
 | `dflow/runtime/parameter_manager.cpp` | 同目录写临时文件。首次发布优先用 `renameat2(RENAME_NOREPLACE)`，不可用时尝试硬链接。显式保存用 `rename` | 首次发布兼容不支持硬链接但支持无覆盖重命名的分区。两种操作都不可用时返回加载失败，避免覆盖已有文件或暴露半写入内容 |
 | `dflow/runtime/runtime.cpp`、`dflow/runtime/thread_manager.cpp` | 线程管理器通过 `getNodeInfo()` 校验归属，通过 Runtime 注入的回调报告错误。外部线程正则只在初始化时编译 | 不依赖 Context 私有节点表，避免每轮扫描重复编译正则 |
 | `dflow/runtime/session_manager.cpp` | 快照写完后原子更新 `current`。更新前失败只回收本次未完成的目录 | 避免残留目录参与下次轮转，同时保留已发布的失败现场 |
-| `dflow/utils.h`、`dflow/runtime/node_registry.cpp` | `EnableFactory` 补齐 `TryRegister`、`HasCreator` 和 `RegisteredTypes`，供双参数创建函数使用 | 注册宏保留首次注册并报告冲突。原有通用 `Register` 仍允许覆盖，无参工厂保持独立 |
+| `dflow/utils.h` | `EnableFactory` 补齐 `TryRegister`、`HasCreator` 和 `RegisteredTypes`，供双参数创建函数使用 | 注册宏保留首次注册并报告冲突。原有通用 `Register` 仍允许覆盖，无参工厂保持独立 |
 
 ### 6.4 尚未完成的验收
 
 - 文件 Sink 的行缓冲无法保护异步队列中尚未送达的消息。外部发送 `SIGKILL` 仍可能丢失尾部日志。
 - 启用框架私有编译告警后，旧 `dflow/json_archive.h` 第 100、105 行提示按地址比较字符串。为避免改变旧归档行为，本轮未改动，需结合旧格式样本单独验证。
-- [Monitor](design/monitor.md) 当前仅接入目录和生命周期。节点状态查询留待专项设计。线程管理器可提供线程快照。
+- [Monitor](design/monitor.md) 当前仅接入目录和生命周期。节点状态汇总留待专项设计。线程管理器可提供线程快照。
 - 本地兼容性测试只使用 Autoware 的原有源码和安装后的 dflow。正式子模块切换、产品全量构建、ROS Topic 联调和目标平台验证仍在第九步范围内，按约定暂缓。
 - 第五章列出的旧 Module、Executor、fifo 和旧 Node 部分启动回滚问题继续保留。根模块类型错误的检查仅拦截无效构造，不改变正常执行循环。

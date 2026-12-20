@@ -26,11 +26,11 @@ class LogManager {
 
 调用方直接使用 Log 库原生宏和接口写日志、按需附带模块或 Node 标签、查询或修改全局等级。上层 Node 直接通过 Log 库追加、替换或关闭 Sink。LogManager 不维护线程标签，也不封装这些操作。
 
-日志从 LogManager 初始化成功时开始记录。配置解析、信号初始化、Session 创建及日志初始化阶段的诊断只写入 stderr，不缓存或回放。日志开头的进程、配置来源和 Session 目录是就绪后的摘要。
+日志从 LogManager 初始化成功时开始记录。在此之前只向 stderr 报告启动失败原因，其他日志不记录、不缓存、不回放。`--check` 和 `--list-nodes` 不初始化日志库，错误直接写入 stderr。日志开头的进程、配置来源和 Session 目录是就绪后的摘要。
 
-INFO 用 `starting`、`running`、`stopping`、`stopped` 分隔正常运行的四个阶段，记录加载成功的库、节点来源、参数文件、启动完成、退出信号或停止原因和退出过程。DEBUG 另记录后续组件初始化和各节点生命周期回调。
+INFO 用 `starting`、`running`、`stopping`、`stopped` 分隔正常运行的四个阶段，记录加载成功的库、节点来源、参数文件、启动完成和退出过程。DEBUG 另记录后续组件初始化和各节点生命周期回调。
 
-框架在日志就绪后通过 g3log 记录警告和错误，日志不可用时写入 stderr。可回滚的错误使用 `G3LOG(G3LOG_ERROR)`，其中 `G3LOG_ERROR` 是 `g3::kError` 的别名。原生 FATAL 会终止进程，无法完成有序清理。
+日志就绪后框架直接使用 g3log 原生宏，关闭后不再记录。日志等级使用 `DEBUG`、`INFO`、`WARNING`、`ERROR`、`FATAL`。配置中的 `WARN` 对应 `WARNING`。可回滚的错误使用 `G3LOG(ERROR)`。原生 FATAL 会终止进程，无法完成有序清理。
 
 日志等级在启动时注册，运行期间调整阈值只更新原子开关。文件 Sink 使用行缓冲，分卷和关闭时检查 `fflush` 和 `fclose` 的结果。强制终止时，异步队列里尚未写出的消息仍可能丢失。行缓冲不保证断电持久性。
 

@@ -44,12 +44,12 @@ class ParameterManager {
 
 | 阶段 | 动作 |
 | --- | --- |
-| 初始化组件 | Runtime 调用 `parameter_manager_.init(config_.values)`，解析 `parameter.default_param_file` 和 `parameter.active_param_file` 的路径，暂不读取参数值。 |
-| 挂载 | 登记全部 Node 信息后，Runtime 在首个 Node 初始化前逐个调用 `parameter_manager_.mount(node)`。 |
+| 初始化组件 | Runtime 调用 `param_.init(config_.values)`，解析 `parameter.default_param_file` 和 `parameter.active_param_file` 的路径，暂不读取参数值。 |
+| 挂载 | 登记全部 Node 信息后，Runtime 在首个 Node 初始化前逐个调用 `param_.mount(node)`。 |
 | 节点初始化 | 各 Node 在 `init(Runtime&)` 返回前完成参数声明和 Module 子包挂载。此时只使用声明默认值。 |
-| 加载 | 全部 Node 初始化成功后，Runtime 调用一次 `parameter_manager_.load()`，有活动文件时通过 `root.load(cfg)` 应用参数，并写入启动快照。 |
+| 加载 | 全部 Node 初始化成功后，Runtime 调用一次 `param_.load()`，有活动文件时通过 `root.load(cfg)` 应用参数，并写入启动快照。 |
 | 启动 | `load()` 成功后才调用各 Node 的 `start()`。依赖最终参数值的业务初始化放在此阶段。 |
-| 关闭 | 业务线程退出后、Node 的 `fini()` 前，Runtime 调用 `parameter_manager_.fini()`，当前实现为空。此后不再通过 Root 访问参数树。 |
+| 关闭 | 业务线程退出后、Node 的 `fini()` 前，Runtime 调用 `param_.fini()`，当前实现为空。此后不再通过 Root 访问参数树。 |
 
 ```cpp
 bool ParameterManager::mount(NodeBase& node) {

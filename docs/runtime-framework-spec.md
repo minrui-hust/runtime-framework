@@ -47,7 +47,7 @@
 | --- | --- | --- |
 | S01 | Node Model | 定义统一 Node 基类及运行接口。 |
 | S02 | Node Factory & Deployment | 通过工厂和配置实现单进程内 Node 实例化与组合部署。 |
-| S03 | Lifecycle Management | 统一驱动 Node 生命周期及异常处理。 |
+| S03 | Lifecycle Management | 统一驱动 Node 生命周期并处理失败。 |
 | S04 | Runtime Context | 提供进程内运行环境、Session 目录及轮转、动态状态读写及按键同步监听。 |
 | S05 | Thread Management | 统一线程创建、调度属性配置及运行信息查询。 |
 | S06 | Communication Middleware Agnostic | Runtime Core 与本地基础库均不绑定通信中间件，Node 自主选择通信实现。 |
@@ -70,7 +70,7 @@
 - Factory 根据配置创建 Node 实例，支持同类型多实例。
 - Runtime 只管理当前单个进程，不负责拉起或管理其他进程。
 - 每个进程对应一份独立的配置文件；Runtime 启动时读取配置并实例化当前进程内的 Node。通过调整各进程配置即可改变 Node 的部署与组合关系。
-- `nodes` 以实例名为键。可选的 `config` 指向业务配置文件，相对路径以部署文件所在目录为基准。通用节点自行决定配置格式和必需性。原有数据流节点由注册创建函数读取 JSON，按原约定传入含 `top` 的配置对象。
+- `nodes` 以实例名为键。可选的 `config` 指向业务 JSON 文件，相对路径以部署文件所在目录为基准。Runtime 将解析后的 JSON 传给节点构造函数，省略时传 `null`。数据流节点要求配置包含 `top`。
 
 ```json
 {
@@ -78,7 +78,7 @@
   "nodes": {
     "perception": {
       "type": "PerceptionNode",
-      "config": "./config/perception.yaml"
+      "config": "./config/perception.json"
     },
     "fusion": {
       "type": "FusionNode"
@@ -96,10 +96,10 @@
 
 ### S03 Lifecycle Management
 
-- Runtime 统一驱动 Node 生命周期并处理异常。Runtime 统一持有并逆序销毁传入的节点和按配置创建的节点。
+- Runtime 捕获按配置创建节点时的异常。五个生命周期接口由节点自行处理异常并通过返回值报告结果。Runtime 统一持有并逆序销毁传入的节点和按配置创建的节点。
 - Node 负责业务资源的申请与释放。
 - Context 的生命周期覆盖 Node 及其线程、回调的完整生命周期。
-- NodeBase 自行记录当前生命周期状态。Context 提供实例名和类型等静态信息。
+- NodeBase 自行记录当前生命周期状态，通过 `state() const noexcept` 提供跨线程只读查询。Context 提供实例名和类型等静态信息。
 
 ### S04 Runtime Context
 
@@ -110,7 +110,7 @@
 | 属性类别 | 基础内容（第一版） | 扩展方式与约束 |
 | --- | --- | --- |
 | 进程公共静态属性 | `Runtime ID`、`Session ID`、`Process Name`、运行目录、`Build Version`（进程构建版本，用于溯源） | 统一归入只读进程信息结构体（或只读 key-value 元数据）按需增补字段；不为单个新字段膨胀 Context 接口，初始化后只读 |
-| Node 实例静态属性 | 实例名、类型、配置路径 | Node 自行读取和校验业务配置 |
+| Node 实例静态属性 | 实例名、类型、配置路径 | Node 自行校验业务配置 |
 | 进程公共动态属性 | 不在 Core 中硬编码具体业务状态（示例：工作模式、录制状态、调试状态） | 用 `key` 标识变量，`T` 约束值类型；仅用于少量进程级共享运行状态，不替代常规通信消息或参数系统 |
 
 #### S04.2 Session 管理
@@ -187,7 +187,7 @@ ctx.unlisten(id);
 
 - **调度属性**：Node 仅声明线程逻辑名和执行内容。框架只应用部署配置中显式指定的属性，未指定的调度策略、优先级、nice 和 CPU 亲和性沿用直接创建 `std::thread` 时的继承行为。
 - **运行模式**：部署 JSON 顶层 `mode` 默认为 `dev`。通过 `createThread()` 创建线程时若未匹配到配置，开发模式（`dev`）不干预调度属性，严格模式（`strict`）抛异常。
-- **失败处理**：`createThread()` 失败时抛出异常，不执行业务函数。ThreadManager 在抛出异常前回收已创建但初始化失败的线程。Runtime 捕获异常后有序关闭，退出码为 `5`。
+- **失败处理**：`createThread()` 失败时抛出异常，不执行业务函数。ThreadManager 在抛出异常前回收已创建但初始化失败的线程。Node 在 `start()` 中捕获异常并返回 `false`，Runtime 有序关闭，退出码为 `5`。
 
 #### S05.3 外部线程发现、配置与快照
 
@@ -284,7 +284,7 @@ ctx.unlisten(id);
 
 #### S07.6 Monitor
 
-Runtime 负责 Monitor 的 `init()` 和 `fini()`，通过 Context 提供 `monitor_dir`。节点状态查询留待 Monitor 专项设计。`monitor` 配置可省略或为空对象。
+Runtime 负责 Monitor 的 `init()` 和 `fini()`，通过 Context 提供 `monitor_dir`。单个节点的状态通过 `NodeBase::state()` 查询，状态汇总留待 Monitor 专项设计。`monitor` 配置可省略或为空对象。
 
 M01–M07 仅为候选需求，具体范围及实现留待 Monitor 专项设计（T11），不纳入当前验收。
 
@@ -307,7 +307,9 @@ M01–M07 仅为候选需求，具体范围及实现留待 Monitor 专项设计�
 ```cpp
 int main() {
     dflow::Runtime runtime;
-    auto node = std::make_unique<PerceptionNode>("perception", "./config/perception.yaml");
+    std::ifstream file("./config/perception.json");
+    auto config = dflow::Config::parse(file);
+    auto node = std::make_unique<PerceptionNode>("perception", config);
     return runtime.run(std::move(node));
 }
 ```
@@ -335,7 +337,7 @@ int main() {
   "nodes": {
     "perception": {
       "type": "PerceptionNode",
-      "config": "./config/perception.yaml"
+      "config": "./config/perception.json"
     },
     "fusion": {
       "type": "FusionNode"

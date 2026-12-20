@@ -20,7 +20,7 @@
   "nodes": {
     "perception": {
       "type": "PerceptionNode",
-      "config": "./config/perception.yaml"
+      "config": "./config/perception.json"
     },
     "control": {
       "type": "ControlNode",
@@ -45,19 +45,21 @@ dflow 加载两个共享库，依次启动 `control` 和 `perception`。按 Ctrl
 ```cpp
 int main() {
     dflow::Runtime runtime;
-    auto node = std::make_unique<PerceptionNode>("perception", "./config/perception.yaml");
+    std::ifstream file("./config/perception.json");
+    auto config = dflow::Config::parse(file);
+    auto node = std::make_unique<PerceptionNode>("perception", config);
 
     return runtime.run(std::move(node));
 }
 ```
 
-独立运行时，应用自行指定配置路径，感知节点在初始化时读取 `perception.yaml`。`run(std::move(node))` 无需注册类型或加载部署列表。按 Ctrl+C 后，Runtime 完成关闭流程并返回，节点在返回前由 Runtime 销毁。
+独立运行时，应用先解析业务 JSON，再构造感知节点。`run(std::move(node))` 无需注册类型或加载部署列表。按 Ctrl+C 后，Runtime 完成关闭流程并返回，节点在返回前由 Runtime 销毁。
 
 需要指定运行环境时，可以传入部署文件路径 `Runtime runtime("camera.json")` 或 JSON 对象 `Runtime runtime(cfg)`，再调用 `runtime.run(std::move(node))`。省略进程名时，文件配置取文件名去掉扩展名，内存配置取可执行文件名。外部实例名必须非空且不含 `/`。
 
 #### 1.1.3 混合运行
 
-`runtime.run(std::move(node))` 也会处理 `cfg` 中的 `libraries` 和 `nodes`。配置校验通过后初始化信号、Session 和日志，再加载业务库并检查类型。组件就绪后，Runtime 先登记外部实例，再按配置创建其他节点，统一驱动生命周期。外部实例名与配置重名时返回 2。Runtime 按登记顺序逆序销毁所有节点。
+`runtime.run(std::move(node))` 也会处理 `cfg` 中的 `libraries` 和 `nodes`。配置校验通过后初始化信号、Session 和日志，再加载业务库并检查注册冲突。组件就绪后，Runtime 先登记外部实例，再按配置创建其他节点，统一驱动生命周期。外部实例名与配置重名时返回 2。Runtime 按登记顺序逆序销毁所有节点。
 
 ### 1.2 CLI
 
@@ -92,7 +94,7 @@ dflow --version                   # 查看构建版本
 
 `nodes` 以实例名为键。读取部署 JSON 时须拒绝重复的实例名，避免解析器静默覆盖。
 
-`libraries` 中的共享库路径和 `nodes.<实例名>.config` 均可使用绝对路径或相对路径。相对路径以部署 JSON 所在目录为基准。通用节点自行决定业务配置格式及是否允许省略。数据流 `Node` 沿用包含 `top` 的 JSON 对象，详见[注册与实例化](design/node.md#3-注册与实例化)。
+`libraries` 中的共享库路径和 `nodes.<实例名>.config` 均可使用绝对路径或相对路径。相对路径以部署 JSON 所在目录为基准。Runtime 在创建节点前解析业务 JSON，省略路径时传入 `null`。节点自行校验业务字段。数据流 `Node` 沿用包含 `top` 的 JSON 对象，详见[注册与实例化](design/node.md#3-注册与实例化)。
 
 线程配置统一放在 `thread` 下。`framework` 配置主线程，`nodes` 配置业务线程，`external` 按顺序匹配外部线程。启动和 `--check` 还须检查 `thread.nodes` 及外部规则中引用的 Node 是否已部署、`match` 能否编译为 ECMAScript 正则、CPU 是否在线。失败时报出配置路径并返回 2。
 
@@ -114,7 +116,7 @@ dflow --version                   # 查看构建版本
   "nodes": {
     "perception": {
       "type": "PerceptionNode",
-      "config": "./config/perception.yaml"
+      "config": "./config/perception.json"
     },
     "control": {
       "type": "ControlNode",
@@ -214,7 +216,7 @@ classDiagram
 
 - SessionManager 持有 `Context&`，用于填写整个 `ProcessInfo`。ThreadManager、LogManager、TraceManager、ParameterManager 和 Monitor 持有 `const Context&`。
 - Context 最先构造、最后析构。Runtime 在绑定后保持地址稳定，确保组件引用和 Node 对 Runtime 的引用始终有效。
-- 节点自行维护生命周期状态，状态查询留待 Monitor 专项设计（[Monitor](design/monitor.md)）。
+- 节点通过 `NodeBase::state()` 提供只读生命周期状态，状态汇总留待 Monitor 专项设计（[Monitor](design/monitor.md)）。
 
 同名工作线程按所属 Node 区分。例如，perception 和 planning 各自的 `worker` 使用各自的部署配置。
 
@@ -284,10 +286,10 @@ flowchart TD
 ### 4.2 调整注册与创建逻辑
 
 - `Component`、`Module` 和 `NodeBase` 分别继承 `EnableFactory<Component>`、`EnableFactory<Module>` 和 `EnableFactory<NodeBase>`。Module 和 NodeBase 同时继承 Component，通过 `using` 选定本类的工厂接口、创建函数类型和受保护的注册表访问入口。
-- `REGISTER_NODE(Type)` 只接受 `NodeBase` 派生类型。Runtime 调用 `NodeBase::Create(name, type, cfg)`，创建结果由 `std::unique_ptr<NodeBase>` 持有。数据流节点的配置转换见[注册与实例化](design/node.md#3-注册与实例化)。
-- `libdflow.so` 显式实例化三类工厂，供主程序和业务插件共享。各类的类型名称彼此独立，普通组件、模块和节点可以同名。
+- `REGISTER_NODE(Type)` 只接受 `NodeBase` 派生类型。Runtime 调用 `NodeBase::Create(name, type, cfg)`，创建结果由 `std::unique_ptr<NodeBase>` 持有。节点配置传递见[注册与实例化](design/node.md#3-注册与实例化)。
+- `EnableFactory` 在 `utils.h` 中定义，按需隐式实例化。三类双参数注册入口由 `libdflow.so` 提供。工厂基类和注册表访问函数使用默认符号可见性，确保隐藏符号的插件也能查询注册结果。各类的类型名称彼此独立，普通组件、模块和节点可以同名。
 - 两个注册宏以及 `Component::Register`、`Module::Register`、`NodeBase::Register` 的双参数创建入口通过 `TryRegister` 保留首次注册。同类别重名时记录冲突，Runtime 在启动前报告并拒绝启动。通用 `EnableFactory::Register` 保留原有覆盖行为，无参创建入口不变。
-- `HasCreator` 和 `RegisteredTypes` 只查询接收实例名和配置的创建函数。部署校验与 `--list-nodes` 仅查询 `EnableFactory<NodeBase>`，类型列表按名称排序。
+- `HasCreator` 和 `RegisteredTypes` 只查询接收实例名和配置的创建函数。`--check` 与 `--list-nodes` 仅查询 `EnableFactory<NodeBase>`，类型列表按名称排序。
 - 类型转换成功后再转移所有权，区分未知类型、类型不匹配和构造异常。创建失败不得向模块树插入空指针。
 
 迁移时保留 `REGISTER_MODULE` 和 `Module::Create<T>` 的写法。`Component::Create<T>` 只查询普通组件，旧代码若通过它查找模块，须改用 `Module::Create<T>`。主程序与插件需一并重编。
@@ -296,7 +298,7 @@ flowchart TD
 
 首版保留 Module 的生命周期实现、Executor 的运行与停止逻辑、fifo 的阻塞行为以及旧 Node 的执行循环。原有 `node_test` 保留为兼容对照。
 
-- **Runtime** 根据节点返回值和异常执行[失败回滚](design/runtime.md#4-失败回滚)。节点内部未上报的 Module 错误，Runtime 无法感知。
+- **Runtime** 根据节点创建结果和生命周期接口返回值执行[失败回滚](design/runtime.md#4-失败回滚)。节点内部未上报的 Module 错误，Runtime 无法感知。
 - **受管节点** 负责上报初始化和启动失败。只要进入过 `start()`，即使尚未创建线程，也须能安全执行 `stop()` 和 `join()`。节点负责让等待中的业务线程退出，回收线程后再释放模块树。
 - **旧节点迁移** 在交给 Runtime 驱动前，逐个验证这些要求。未通过的节点继续由旧入口驱动。底层修复见[后续改进](runtime-framwork-impl.md#5-后续改进)。
 
@@ -323,9 +325,9 @@ flowchart TD
 | D07 | 外部实例先登记，配置实例按名字典序登记，按登记顺序逐个 `init(Runtime&)` 再逐个 `start()`，关闭逆序；v1 不支持依赖声明 | 行为确定、易排查 | 依赖图拓扑排序 / 并行启动（列入 v2） | [Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[Runtime · 关闭顺序](design/runtime.md#3-关闭顺序) | 待确认 |
 | D08 | 进入 start 的实例参与 stop 和 join，初始化成功的实例参与 fini | 覆盖部分启动及未启动状态 | 只清理 Running 实例 | [Runtime · 失败回滚](design/runtime.md#4-失败回滚) | 待确认 |
 | D09 | 生命周期调用不设超时，卡死时由外部强制终止 | 避免误杀耗时较长的初始化或清理操作 | 进程内超时监控 | [Runtime · 失败回滚](design/runtime.md#4-失败回滚) | 已确认 |
-| D10 | 框架捕获节点异常。`init`、`start` 失败分别返回 1、5。运行期错误记录日志并触发有序关闭 | 防止异常逸出导致无日志崩溃 | 不捕获（`std::terminate`） | [Runtime · 失败回滚](design/runtime.md#4-失败回滚) | 待确认 |
+| D10 | Runtime 捕获节点创建异常，五个生命周期接口以返回值报告失败。`init`、`start` 失败时退出码分别为 1、5 | 节点处理内部异常，框架按阶段回滚 | 框架统一捕获生命周期异常 | [Runtime · 失败回滚](design/runtime.md#4-失败回滚) | 已确认 |
 | D11 | 主线程用 `poll()` 等待 `signalfd` 和 `eventfd`，按超时刷新线程表 | Runtime Core 无需额外线程 | 独立事件处理线程 | [Runtime · 主线程事件循环](design/runtime.md#主线程事件循环) | 已确认 |
-| D12 | 退出码由框架决定，`stop()` 仅接收可选原因 | 供进程管理器区分启动故障 | 统一非 0 | [Runtime · 关闭请求与退出码](design/runtime.md#5-关闭请求与退出码) | 待确认 |
+| D12 | 退出码由框架决定，调用方在 `stop()` 前自行记录退出原因 | 供进程管理器区分启动故障 | 统一非 0 | [Runtime · 关闭请求与退出码](design/runtime.md#5-关闭请求与退出码) | 待确认 |
 | D13 | Runtime ID 为每次启动生成的 UUIDv4；Session ID 等于目录名 | Runtime ID 不依赖时钟，未校时也全局唯一 | Runtime ID 与 Session ID 合一 | [Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程) | 待确认 |
 | D14 | Session 目录名使用本地时间，同名追加 `_N`。轮转排序方式待确认 | 同秒重启时避免重名，时钟回拨可能影响排序 | 按目录时间及数字后缀排序 | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 轮转](design/session-manager.md#3-轮转) | 待确认 |
 | D15 | `session.directory` 直接作为会话根目录。组合部署和独立运行均只使用根目录下的 `.process.lock`，同根目录互斥，冲突时退出码为 3 | 进程崩溃时内核自动释放锁，无残留误判 | PID 文件（PID 复用导致误判） | [SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[SessionManager · 独立运行](design/session-manager.md#4-独立运行) | 已确认 |

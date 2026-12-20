@@ -63,7 +63,7 @@ class ThreadManager {
 构造时只绑定 Context。由 [Runtime](runtime.md#2-启动与运行流程) 统一调用 `init` 和 `fini`，Node 通过 `thread()` 使用线程服务。
 
 - `init(config_.values)` 从 `cfg.thread` 加载主线程、业务线程配置和外部线程匹配规则，预先解析调度属性、编译外部线程正则，再初始化线程表并登记主线程。失败时自行回滚并返回 `false`。
-- Runtime 主线程在[事件循环](runtime.md#主线程事件循环)中每秒调用一次私有接口 `refresh()`，退出循环后停止扫描。ThreadManager 不创建扫描线程，业务 Node 不能直接调用 `refresh()`。
+- Runtime 主线程在[事件循环](runtime.md#主线程事件循环)中每次 `poll()` 等待 1000 ms 超时后调用一次私有接口 `refresh()`，退出循环后停止扫描。ThreadManager 不创建扫描线程，业务 Node 不能直接调用 `refresh()`。
 - `fini()` 清理线程表和配置资源。业务线程已在 `destroyNodes()` 回收。初始化未完成时也允许调用 `fini()`。
 
 ## 2. createThread
@@ -80,7 +80,7 @@ worker_ = runtime_->thread().createThread(name(), "worker", fn);
 3. 新线程取得 TID，设置 OS 名称（逻辑名截断至 15 字节），应用调度属性并登记到线程表。创建与扫描协调，避免扫描将新线程误判为外部线程。
 4. 创建方等待新线程通过 promise 回报初始化结果。初始化成功后新线程即可执行 `fn()`，不保证晚于 `createThread()` 返回。若初始化失败，新线程跳过 `fn()`，记录配置错误和退出时间，ThreadManager 在调用线程中先 `join()` 再抛出异常。
 
-参数校验、操作系统创建线程或线程初始化失败时，异常应包含 Node 实例名、线程名和失败原因。Node 将异常向上传递，由 Runtime 记录并按[失败回滚流程](runtime.md#4-失败回滚)有序关闭（退出码 `5`）。业务函数自身抛出的异常由线程入口捕获并请求 Runtime 关闭，线程退出时记录 `exit_ns`。
+参数校验、操作系统创建线程或线程初始化失败时，异常应包含 Node 实例名、线程名和失败原因。Node 在 `start()` 内捕获创建异常，记录原因并返回 `false`。Runtime 按[失败回滚流程](runtime.md#4-失败回滚)有序关闭（退出码 `5`）。业务函数自身抛出的异常由线程入口捕获并请求 Runtime 关闭，线程退出时记录 `exit_ns`。
 
 Node 在 `stop()` 中通知工作线程退出并唤醒等待者，在 `join()` 中对每个 `joinable()` 的线程调用 `join()`。部分启动失败时同样回收此前已创建的线程。
 

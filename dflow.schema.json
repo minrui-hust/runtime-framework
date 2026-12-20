@@ -314,7 +314,7 @@
           "minLength": 1
         },
         "config": {
-          "description": "可选的业务配置文件路径。相对路径以部署文件所在目录为基准。Node 自行读取、解析和校验，并决定是否允许省略。",
+          "description": "可选的业务 JSON 文件路径，相对路径以部署文件所在目录为基准。Runtime 将解析结果传给节点构造函数，省略时传 null。",
           "type": "string",
           "minLength": 1
         }

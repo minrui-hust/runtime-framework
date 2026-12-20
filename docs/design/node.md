@@ -22,6 +22,7 @@ class NodeBase : public Component, public EnableFactory<NodeBase> {
   NodeBase(const std::string& name, const Config& cfg);
   ~NodeBase() override;
   const std::string& name() const noexcept;
+  NodeState state() const noexcept;
   param2::ParamPack& params();
   virtual bool init(Runtime& runtime);
   virtual bool start();
@@ -35,12 +36,12 @@ class NodeBase : public Component, public EnableFactory<NodeBase> {
  private:
   friend class Runtime;
   param2::ParamPack params_;
-  NodeState state_ = NodeState::kCreated;
-  bool runInit(Runtime& runtime);
-  bool runStart();
-  void runStop();
-  bool runJoin();
-  void runFini();
+  std::atomic<NodeState> state_{NodeState::kCreated};
+  bool initNode(Runtime& runtime);
+  bool startNode();
+  void stopNode();
+  bool joinNode();
+  void finiNode();
 };
 
 struct Node : NodeBase {
@@ -85,36 +86,35 @@ enum class NodeState { kCreated, kInitializing, kInitialized, kStarting, kRunnin
 }  // namespace dflow
 ```
 
-Runtime 按阶段调用 NodeBase 的私有入口。NodeBase 在调用业务虚函数前标记当前阶段，返回后按结果更新 `state_`，抛异常按失败处理。派生类无需维护状态。首版不记录状态变化时间，也不提供状态查询接口。
+Runtime 按阶段调用 NodeBase 的私有入口。NodeBase 在调用业务虚函数前标记当前阶段，返回后按结果更新 `state_`。五个生命周期接口以返回值报告结果，节点自行处理内部异常，不得让异常逸出。派生类无需维护状态。首版不记录状态变化时间。
+
+持有有效节点引用的调用方可跨线程调用 `state() const noexcept` 查询当前状态。状态读写使用 `std::memory_order_relaxed`，仅供观测，不保证其他业务数据同步。直接调用业务虚函数不更新状态。
 
 下表适用于 Runtime 驱动的实例。旧节点迁移前须单独验证[托管要求](../runtime-framework-design.md#43-旧节点兼容与托管要求)，尤其是 `start()` 失败时执行器或线程尚未创建的情况。正常路径为 `Created → Initializing → Initialized → Starting → Running → Stopping → Joined → Stopped`。Runtime 在管理线程串行调用各阶段，业务执行由 Node 自行驱动。
 
 | 调用 | 成功返回时的保证 |
 | --- | --- |
 | `init(Runtime&)` | 完成参数声明和所需的 Module 子包挂载，此时使用默认值，尚未启动业务线程 |
-| `start()` | 使用加载后的生效参数启动业务，非阻塞返回。将每个返回的 `std::thread` 存入成员，创建异常向上传递 |
+| `start()` | 使用加载后的生效参数启动业务，非阻塞返回。将每个返回的 `std::thread` 存入成员，创建失败时捕获异常、记录原因并返回 `false` |
 | `stop()` | 已发出停止请求并唤醒等待者，不等待其他 Node 或线程退出 |
 | `join()` | Node 已回收所有成功创建的工作线程，包括部分启动失败时已持有的线程，后续不再执行业务回调 |
 | `fini()` | 释放初始化资源 |
 
 ## 3. 注册与实例化
 
-[Runtime](runtime.md#2-启动与运行流程) 在 Session 和日志就绪后执行 `loadLibraries()`，完成加载与类型检查。组件就绪后先登记外部实例，再由 `createNodes()` 构造配置中的节点。外部实例无需工厂注册。
+[Runtime](runtime.md#2-启动与运行流程) 在 Session 和日志就绪后执行 `loadLibraries()`，完成加载与注册冲突检查。组件就绪后先登记外部实例，再由 `createNodes()` 构造配置中的节点。外部实例无需工厂注册。
 
 `REGISTER_NODE` 和 `REGISTER_MODULE` 分别注册到 `EnableFactory<NodeBase>` 和 `EnableFactory<Module>`。两者仍继承 `Component`，通过 `using` 选定本类工厂的接口与类型别名。普通组件继续使用 `EnableFactory<Component>`。Runtime 调用 `NodeBase::Create` 创建节点，根模块和子模块均使用 Module 工厂。
 
 1. `RuntimeConfig::load` 读取并校验配置，补全默认值和解析路径。省略进程名时，文件配置取文件名去掉扩展名。内存配置在传入外部实例时取可执行文件名，否则必须指定进程名。
 2. 按顺序调用 `dlopen` 加载业务库。库加载时由 `REGISTER_NODE(Type)` 和 `REGISTER_MODULE(Type)` 静态注册，注册名为宏参数原文（含命名空间）。静态初始化仅登记类型，不创建业务实例或启动线程。
-3. 汇总编译期链接和动态加载的注册结果。按 [调整注册与创建逻辑](../runtime-framework-design.md#42-调整注册与创建逻辑) 检查同类别重名，再检查各部署类型是否为已注册的 NodeBase 派生类、实例名是否唯一。库与类型无需一一对应。
-4. 库文件、依赖或符号解析失败时，报告配置项路径、库路径和加载器错误。注册及实例校验失败时报告相关类型或实例。退出码为 2。正常启动时加载及类型检查错误写入 Session 日志。CLI 检查和列表命令的错误写入 stderr，不创建 Session。
+3. 汇总编译期链接和动态加载的注册结果。按 [调整注册与创建逻辑](../runtime-framework-design.md#42-调整注册与创建逻辑) 检查同类别重名。仅 `--check` 调用 `NodeBase::HasCreator()` 逐个检查配置中的类型。正常启动直接调用 `NodeBase::Create()`，未知类型按构造失败处理。库与类型无需一一对应。
+4. 库文件、依赖或符号解析失败时，报告配置项路径、库路径和加载器错误。注册及实例校验失败时报告相关类型或实例。退出码为 2。正常启动时加载及创建错误写入 Session 日志。CLI 检查和列表命令的错误写入 stderr，不创建 Session。
 
 **库的生命周期**。建议使用 `RTLD_NOW | RTLD_LOCAL`，由各业务库显式链接自身依赖。已加载的库保留到进程退出，避免注册表中的创建函数、回调或析构函数失效。当前不支持运行中热加载或卸载。
 
-部署文件的 `nodes.<实例名>.config` 始终是可选路径。Runtime 按实例名字典序调用注册的创建函数，传入实例名和解析后的路径（省略时为 JSON `null`），接收 `std::unique_ptr<NodeBase>`。
+部署文件的 `nodes.<实例名>.config` 是可选的业务 JSON 文件路径。Runtime 在 `createNodes()` 中按实例名字典序读取并解析配置，调用 `NodeBase::Create(name, type, config)`。省略路径时传入 JSON `null`。读取、解析或构造失败时回滚并返回 2。`--check` 不读取业务文件。
 
-| 类型 | 配置处理 |
-| --- | --- |
-| 直接继承 `NodeBase` 的业务节点 | 构造时保存配置路径，无需 `top`。在 `init(Runtime&)` 中按业务格式读取和校验，失败返回 `false`。 |
-| 继承 `Node` 的数据流节点 | 默认注册创建函数在构造前读取 JSON，传入含 `top.type` 和 `top.config` 的配置对象。缺少文件、解析失败或构造失败按实例创建失败处理。 |
+注册宏统一将实例名和解析后的 `Config` 传给构造函数。普通节点自行校验业务字段。数据流 `Node` 从 `top.type` 和 `top.config` 创建根 Module。
 
-外部实例由调用者直接构造，`NodeInfo.type` 留空，不从 C++ 类型名推断注册名。数据流节点仍接收原来的配置对象，在构造时创建根 Module。Runtime 不重新构造节点或模块树。组合部署的 `NodeInfo` 保留原配置路径。
+配置创建的节点在 `NodeInfo.config_path` 中保留解析后的文件路径。外部实例由调用者传入已解析的配置并构造，Runtime 不推断其类型或配置路径。

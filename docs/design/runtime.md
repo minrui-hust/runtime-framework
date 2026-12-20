@@ -20,16 +20,16 @@ class Runtime {
   Context& context();
   ThreadManager& thread();
   ParameterManager& param();
-  void stop(const std::string& reason = {});
+  void stop();
 
  private:
   detail::RuntimeConfig config_;  // 生效配置、文件来源及可选的原文快照
-  Context context_;
-  ThreadManager thread_manager_;
-  SessionManager session_manager_;
-  LogManager log_manager_;
-  TraceManager trace_manager_;
-  ParameterManager parameter_manager_;
+  Context ctx_;
+  ThreadManager thread_;
+  SessionManager session_;
+  LogManager log_;
+  TraceManager trace_;
+  ParameterManager param_;
   Monitor monitor_;
   std::vector<std::unique_ptr<NodeBase>> nodes_;  // 按登记顺序持有所有节点
 };
@@ -88,9 +88,9 @@ return result;
 | --- | --- |
 | 配置校验 | `RuntimeConfig::load` 按需读取部署文件，校验字段、实例名和线程归属，补默认值并解析路径。此时不加载动态库，也不创建 Session。 |
 | 信号、Session 和日志 | `initSignals()` 屏蔽退出信号并创建 `signalfd`。`initComponents()` 先由 SessionManager 填写 ProcessInfo 并创建会话，再启动 LogManager。 |
-| 加载业务库 | `loadLibraries` 按 `libraries` 的顺序加载动态库，检查注册冲突及配置中的节点类型。仅使用编译期链接时也校验所配置的类型。 |
+| 加载业务库 | `loadLibraries` 按 `libraries` 的顺序加载动态库，检查注册冲突。仅运行外部实例且未配置业务库时，也检查编译期注册冲突。 |
 | 其余组件 | 加载成功后依次初始化 ThreadManager、TraceManager、ParameterManager 和 Monitor。 |
-| 节点登记与创建 | 如有外部实例，先用 `addNode` 登记。随后始终调用 `createNodes`，按实例名字典序创建并登记配置中的节点。省略 `nodes` 时直接返回。详见[注册与实例化](node.md#3-注册与实例化)。 |
+| 节点登记与创建 | 如有外部实例，先用 `addNode` 登记。随后始终调用 `createNodes`，按实例名字典序读取业务 JSON、创建并登记节点。省略 `nodes` 时直接返回。详见[注册与实例化](node.md#3-注册与实例化)。 |
 | 节点启动 | `startNodes()` 先挂载全部参数包，按登记顺序逐个 `init`，统一[加载参数](parameter-manager.md#21-参数文件)，再按相同顺序逐个 `start`。对未创建的配置线程记 WARN。 |
 | 进程运行 | 全部节点启动成功后，主线程进入 `spin()`，等待退出并定期刷新线程表。 |
 | 关闭 | 按[关闭顺序](#3-关闭顺序)回收节点和组件，最后关闭 `signalfd`、恢复信号掩码并返回退出码。 |
@@ -101,7 +101,7 @@ return result;
 
 - 主线程在创建其他线程前屏蔽退出信号，后续线程继承掩码。自带入口若已有其他线程，须确保它们也屏蔽这些信号。启动期间不检查退出请求，已屏蔽的退出信号保持挂起。
 - `spin()` 用 `poll()` 等待 `signalfd` 和 `eventfd`。任一描述符就绪即返回。启动阶段积累的信号和停止请求在首次等待时生效。
-- 按单调时钟计算距下次扫描的剩余时间，作为 `poll()` 超时。每秒调用一次 `thread_manager_.refresh()`。等待被 `EINTR` 中断时重新计算剩余时间。
+- `poll()` 超时设为 1000 ms。超时后调用一次 `thread_.refresh()`，返回负值时直接重新等待。扫描不要求精确周期。
 
 ## 3. 关闭顺序
 
@@ -110,14 +110,14 @@ return result;
 1. 禁止新建业务线程。ext 停止接收参数管理请求并等待在途调用结束。Context 停止接受新监听和新回调，等待在途回调结束。
 2. 对进入过 `start()` 的 Node 置 `kStopping`，调用其 `stop()`，由 Node 通知工作线程退出并唤醒等待者。
 3. 对同一批 Node 调用 `join()`，由各 Node 回收自己持有的线程，完成后置 `kJoined`。
-4. 调用 `parameter_manager_.fini()`，当前实现为空，不卸载参数包。此后不再访问 Root，进程退出前不再启动 Runtime。
+4. 调用 `param_.fini()`，当前实现为空，不卸载参数包。此后不再访问 Root，进程退出前不再启动 Runtime。
 5. 对全部初始化成功的 Node 调用 `fini()`。正常结束置 `kStopped`，失败保留错误记录。Runtime 按登记顺序逆序销毁全部实例。
 6. `finiComponents()` 依次关闭 Monitor、TraceManager、ThreadManager、LogManager、SessionManager。停止全部采集调用后再关闭 TraceManager，日志保持到 Trace 尾批处理结束。
 7. `finiSignals()` 排空并关闭 `signalfd`，恢复主线程原有信号掩码。
 
 ## 4. 失败回滚
 
-配置校验失败向 stderr 报错并返回 2，不创建 Session。信号初始化失败时关闭已创建的 `signalfd` 并恢复原信号掩码。正常启动时，业务库加载、注册冲突或节点类型检查失败返回 2，保留本次 Session 和错误日志。
+配置校验失败向 stderr 报错并返回 2，不创建 Session。信号初始化失败时关闭已创建的 `signalfd` 并恢复原信号掩码。正常启动时，业务库加载失败或注册冲突返回 2。未知类型由 `createNodes()` 在创建对应节点时发现，按工厂异常回滚并返回 2。以上情况均保留本次 Session 和错误日志。
 
 `initComponents()` 失败时直接返回错误码，跳过节点登记与创建。`run()` 统一执行 `destroyNodes()`、`finiComponents()` 和 `finiSignals()`，在返回前清理已初始化的组件并恢复信号掩码。进程信息、Session 或主线程初始化失败返回 3，其余组件初始化失败返回 4。
 
@@ -125,26 +125,26 @@ return result;
 
 `run()` 不统一捕获框架内部的意外异常。异常一旦逃逸，后续清理步骤可能被跳过。
 
-NodeBase 按自身状态判断哪些回调需要执行。`start()` 失败后仍执行 `stop()` 和 `join()`，`stop()` 失败后仍执行 `join()`。只有初始化成功但尚未启动或已经完成 `join()` 的节点执行 `fini()`。
+Runtime 捕获节点创建异常。NodeBase 直接调用五个生命周期接口，按返回值更新状态，不捕获异常。`start()` 失败后仍执行 `stop()` 和 `join()`，`stop()` 失败后仍执行 `join()`。只有初始化成功但尚未启动或已经完成 `join()` 的节点执行 `fini()`。
 
 | 中断点 | 处理 |
 | --- | --- |
-| 节点构造或参数包挂载失败 | 跳过全部 Node 生命周期接口。结束参数管理后逆序销毁托管实例，保留已完成的挂载，退出码 2 |
-| `init(Runtime&)` 返回 false 或抛异常 | 标记 `kInitFailed`，失败实例自行回滚部分资源，已成功实例仅调用 `fini()` |
-| `parameter_manager_.load()` 失败 | 跳过所有 Node 的 `start()`，逆序执行 `fini()` 并清理组件，退出码 4 |
-| `start()` 返回 false 或抛异常 | 包括 `createThread()` 抛出的异常。记录错误并返回 5，进入回滚。失败实例与已启动实例一同执行 stop、join，回收已成功创建的线程。全部初始化成功的实例执行 fini |
-| 回调或线程函数抛异常 | 在调用边界捕获，记录实例及阶段，请求有序关闭 |
-| 清理阶段返回 false 或抛异常 | 记录错误并继续其他实例的清理。无法确认线程已退出时禁止释放其依赖对象，按致命故障退出 |
+| 业务 JSON 读取或解析失败、节点工厂抛异常或返回空指针、参数包挂载失败 | 跳过全部 Node 生命周期接口。结束参数管理后逆序销毁托管实例，保留已完成的挂载，退出码 2 |
+| `init(Runtime&)` 返回 `false` | 标记 `kInitFailed`，失败实例自行回滚部分资源，已成功实例仅调用 `fini()` |
+| `param_.load()` 失败 | 跳过所有 Node 的 `start()`，逆序执行 `fini()` 并清理组件，退出码 4 |
+| `start()` 返回 `false` | 节点自行捕获 `createThread()` 异常并返回 `false`。Runtime 记录错误并返回 5，进入回滚。失败实例与已启动实例一同执行 stop、join，回收已成功创建的线程。全部初始化成功的实例执行 fini |
+| Context 监听回调或受管线程业务函数抛异常 | Context 记录监听键，ThreadManager 记录节点名和线程名。两者自行记录异常原因，再通过无参回调请求 Runtime 停止 |
+| 清理阶段返回 `false` | 记录错误并继续其他实例的清理。无法确认线程已退出时禁止释放其依赖对象，按致命故障退出 |
 
 Runtime 不为生命周期调用设置超时。主线程执行这些调用期间不会处理退出信号。若调用卡死，重复发送退出信号也无法强制退出，必要时由外部发送 `SIGKILL`。
 
 ## 5. 关闭请求与退出码
 
-Node 可调用 `runtime_->stop()` 或 `runtime_->stop("原因")`。非空原因在调用时写入日志，日志未就绪或已关闭时写入 stderr，Runtime 不保存原因。`stop()` 写入 `eventfd` 唤醒主线程，不等待节点清理。调用方须在 Runtime 析构前结束所有 `stop()` 调用。
+调用方在调用 `runtime_->stop()` 前自行记录退出原因并选择日志等级。`stop()` 写入 `eventfd` 唤醒主线程，不等待节点清理。调用方须在 Runtime 析构前结束所有 `stop()` 调用。
 
 - `SIGINT`、`SIGTERM`、`SIGHUP` 和 `stop()` 触发相同的[关闭顺序](#3-关闭顺序)。
 - 恢复原信号掩码时，仍挂起的退出信号按原有信号处理方式处置。若信号导致进程终止，`run()` 不保证返回下表中的退出码。
-- `run()` 返回启动结果。受管线程、Context 或 `poll()` 发生运行期错误时，记录错误并有序关闭，退出码保持为 0。
+- `run()` 返回启动结果。受管线程或 Context 发生运行期错误时，记录错误并有序关闭，退出码保持为 0。
 - `SIGSEGV`/`SIGABRT`/`SIGFPE`/`SIGILL`/`SIGBUS` 由 Log 外部库的崩溃处理器负责（刷盘后终止），Runtime 不注册这些信号。
 
 | 退出码 | 含义 |
