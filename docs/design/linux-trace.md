@@ -49,7 +49,7 @@ void serialize(Archive& ar, Position& p) {
 | `std::pair`、`std::tuple` | 按元素顺序编码为数组，空元组写成空数组 |
 | `std::map`、`std::unordered_map` | `std::string` 键写成 map，其他键沿用键值对数组 `[[key, value], …]`，兼容现有 JSON 解码器。无序容器不保证输出顺序 |
 
-STL 数组或映射的元素数超过 `UINT32_MAX` 时，编码器在写入容器头前拒绝该记录，保留同批其他记录，`dropped` 加一。其他容器由业务侧按需提供适配。采集数据只使用 MessagePack。仅提供 `to_json` 或 `adl_serializer` 的类型无法通过编译，业务侧需自行实现 `serialize` 或 `save`。直接编码的 `double` 保持 64 位，已有解码器按字段读取，不能依赖字段顺序或浮点压缩后的字节数。
+STL 数组或映射的元素数超过 `UINT32_MAX` 时，编码器在写入容器头前拒绝该记录，保留同批其他记录，`dropped` 加一。其他容器由业务侧按需提供适配。采集数据只使用 MessagePack。仅提供 `to_json` 或 `adl_serializer` 的类型无法通过编译，业务侧需自行实现 `serialize` 或 `save`。直接编码的 `double` 保持 64 位，业务 map 的字段顺序和浮点压缩后的字节数不作为兼容性要求。
 
 ### 1.2 Tracer 管理接口
 
@@ -129,7 +129,7 @@ class ISink {
 
 - **资源管理**。构造成功即表示资源可用。构造失败由调用方处理。析构函数负责必要的刷新和资源释放，不得抛出异常。框架不要求统一的打开、关闭或刷盘接口。
 - **写入契约**。框架为每个实例分配一个工作线程，串行调用该实例的 `write(data, len)`。每次传入一个完整的 MessagePack 数组，`len` 为字节数，缓冲区仅在调用期间有效。完整接收返回 `true`，失败返回 `false`。
-- **外部依赖**。`FileSink(name, directory, max_file_size)` 在构造时创建首卷，容量参数以字节为单位，见[文件分卷与恢复](#37-filesink)。依赖发布器的扩展在发布器就绪后添加 Sink，在 `removeSink` 成功返回后才可释放发布器。具体 Sink 无需再创建队列和线程。
+- **外部依赖**。`FileSink(name, directory, max_file_size, compress = true)` 在构造时创建首卷，容量参数以字节为单位，见[文件分卷与恢复](#37-filesink)。依赖发布器的扩展在发布器就绪后添加 Sink，在 `removeSink` 成功返回后才可释放发布器。具体 Sink 无需再创建队列和线程。
 
 ### 1.4 启动配置
 
@@ -181,7 +181,7 @@ class ISink {
 
 #### 本地文件输出
 
-`max_file_size_mib` 为正整数，默认 `512`。调用方校验后乘以 1,048,576 换算为字节，结果不得超过 `std::size_t` 的上限。该值仅控制单卷大小，不限制整个 Session 的总容量。单个批次超过上限时独占一卷。输出目录由调用方指定，dflow 使用当前 Session 的 `trace/`。
+`max_file_size_mib` 为正整数，默认 `512`。调用方校验后乘以 1,048,576 换算为字节，结果不得超过 `std::size_t` 的上限。该值按实际写入的字节数控制单卷大小，不限制整个 Session 的总容量。单个批次超过上限时独占一卷。输出目录由调用方指定，dflow 使用当前 Session 的 `trace/`。
 
 ### 1.5 使用示例
 
@@ -226,7 +226,7 @@ int run(nlohmann::json cfg) try {
 
 Tracer 线程将记录逐条写入 MessagePack 缓冲区，分发前补齐数组头，再将编码后的 `Batch` 分发给各个 Sink。各 Sink 的工作线程共享这份只读数据，独立完成输出。
 
-沿用 Autoware `common::DataTracer` 的批量记录格式，采集频率统一按时间间隔控制。输出层参考 Middleware MCU Trace 的 `ISink`，将 ROS 发布和录包留给上层扩展。为使业务线程只承担筛选和快照开销，在出队后用 msgpack 直接编码业务数据。基于 MCU 的 msgpack 实现，类型萃取和容器均使用 C++17 标准库。STL 适配统一放在 `msgpack/serialize.h`，定长类型共用 `serialize`，动态容器分别实现 `save/load`，`std::string_view` 仅支持写入。
+沿用 Autoware `common::DataTracer` 的组批方式，每条记录使用固定三元素数组，采集频率统一按时间间隔控制。输出层参考 Middleware MCU Trace 的 `ISink`，将 ROS 发布和录包留给上层扩展。为使业务线程只承担筛选和快照开销，在出队后用 msgpack 直接编码业务数据。基于 MCU 的 msgpack 实现，类型萃取和容器均使用 C++17 标准库。STL 适配统一放在 `msgpack/serialize.h`，定长类型共用 `serialize`，动态容器分别实现 `save/load`，`std::string_view` 仅支持写入。
 
 参考 g3log 的两级线程模型，框架为每个 Sink 管理独立的有界队列和工作线程。这样文件写入和 ROS 发布可以并行，任一路变慢时，另一路仍能接收新批次。
 
@@ -705,30 +705,38 @@ class Batch {
 ```
 
 - **缓冲区**。每批首次追加时分配 4 KiB，`pos_` 指向下次写入位置。空间不足时取当前容量的两倍与本次写入所需总长度中的较大值，一次扩容并复制已写字节。长度溢出或分配失败时回滚当前记录。
-- **逐条编码**。首条追加时按批次上限预留 1、3 或 5 字节的 MessagePack 数组头。外层直接写入五字段 map，沿用原 JSON 对象的键顺序 `data`、`kind`、`name`、`stamp`、`version`。固定的键名、类型前缀和常量值预编码为连续字节片段，按段写入。业务数据直接写入同一缓冲区。名称按字节长度选择 fixstr、str8、str16 或 str32。
+- **逐条编码**。首条追加时按批次上限预留 1、3 或 5 字节的 MessagePack 数组头。每条记录写入 `fixarray(3)`（`0x93`），再依次写入名称、采集时间和业务值。业务值直接编码到同一缓冲区。
 - **失败回滚**。追加前保存缓冲区长度，完整写入后才增加计数。中途失败时恢复原长度，已入批记录及其截止时间不变。
 - **批次封装**。实际条数为 1–15、16–65535、65536 及以上时分别使用 fixarray、array16、array32。短批跨过长度边界时移除多余的头部占位字节。每批只调用一次 `finish()`，封装后保留记录数和字节数组。`size()` 返回记录数，`written()` 返回实际字节数。最后一个引用释放时销毁批次。
 
-每批是一个 MessagePack 数组。每个数组元素代表一条采集记录，字段沿用 DataTracer 的格式。`version` 固定为整数 1，`kind` 固定为 `metric`，`name` 保留原名称，`data` 保留业务转换结果。`stamp` 按 `stamp_ns / 1e9` 计算双精度秒数。与原编码器一致，能精确表示为 float32 时使用 float32，其余使用 float64。外层 `stamp` 始终表示采集时间。原先依赖外层时间戳对齐测量数据的离线工具需要改读 `data` 中的业务时间。
+每批是一个 MessagePack 数组，每条记录固定为 `[name, stamp, data]`。字段名不写入文件。
+
+| 下标 | 字段 | 含义 |
+| --- | --- | --- |
+| 0 | `name` | 字符串形式的信号名 |
+| 1 | `stamp` | 采集时的系统时间，按 `stamp_ns / 1e9` 计算 Unix 秒。能用 float32 精确表示时写 float32，否则写 float64 |
+| 2 | `data` | 一个完整的 MessagePack 值。业务需要测量时间时自行携带 |
+
+`TRACE("event", "takeoff")` 是普通字符串信号，沿用相同的采集和输出规则。
 
 ```json
 [
-  {"data": {"x": 1.0, "y": 2.0, "z": 3.0}, "kind": "metric",
-   "name": "position", "stamp": 123.456, "version": 1}
+  ["position", 123.456, {"x": 1.0, "y": 2.0, "z": 3.0}],
+  ["event", 123.457, "takeoff"]
 ]
 ```
 
-**读取边界**。Autoware 的 `tools/trace_parser.py` 每次从一条 ROS 消息取出一个数组。每卷内多个数组首尾相接，逐卷使用独立的流式 MessagePack 解码器。异常中断时保留已解出的完整批次，忽略不完整的尾批，下一卷从头解码。现有 MCAP 脚本仍需 ROS 消息封装，不能直接将该文件当作 bag 打开。
+**读取边界**。旧版五字段 map 的解析器需改为按位置读取，新记录不含 `kind` 和 `version`。压缩卷先逐帧解压。解压后或未压缩卷中，多个数组首尾相接，逐卷使用独立的流式 MessagePack 解码器。异常中断时保留已解出的完整批次，忽略不完整的尾批，下一卷从头解码。现有 MCAP 脚本仍需 ROS 消息封装，不能直接将该文件当作 bag 打开。
 
 ### 3.7 FileSink
 
-FileSink 按大小分卷，文件名使用创建时的本地时间。每卷独立保存[完整的 MessagePack 批次](#36-序列化与数据格式)，不另加文件头或长度字段。
+FileSink 默认在已有的 Sink 工作线程中压缩。每个[MessagePack 批次](#36-序列化与数据格式)独立编码为一个标准 LZ4 Frame（级别 `-4`），连续写入，不加自定义头。用 `LZ4F_compressFrameBound` 估算上限，复用输出缓冲区。`compress=false` 时直接写入原始批次。
 
 ```cpp
 class FileSink final : public ISink {
  public:
     FileSink(const std::string& name, const std::filesystem::path& directory,
-             std::size_t max_file_size);
+             std::size_t max_file_size, bool compress = true);
     ~FileSink() noexcept override;
     FileSink(const FileSink&) = delete;
     FileSink& operator=(const FileSink&) = delete;
@@ -736,7 +744,9 @@ class FileSink final : public ISink {
 
  private:
     std::filesystem::path directory_;
-    std::size_t max_file_size_;  // 字节
+    std::size_t max_file_size_;  // 实际文件字节数
+    bool compress_;
+    std::vector<std::uint8_t> compression_buffer_;
     std::uint64_t next_sequence_ = 1;
     std::size_t current_size_ = 0;
     std::FILE* file_ = nullptr;
@@ -746,10 +756,10 @@ class FileSink final : public ISink {
 
 #### 创建与分卷
 
-文件名为 `<Sink 名称>_<序号>_YYYYMMDD_HHMMSS.msgpack`。同一目录下各名称独立编号。序号从 1 开始，至少 6 位，左侧补零。时间取创建该卷时的本地时间。按序号的数值确定分卷顺序，即使同秒切卷或系统时间回拨，顺序也明确。
+文件名为 `<Sink 名称>_<序号>_YYYYMMDD_HHMMSS.msgpack[.lz4]`。压缩卷带 `.lz4` 后缀。两种格式共用序号，同一目录下各名称独立编号。序号从 1 开始，至少 6 位，左侧补零。时间取创建该卷时的本地时间。按序号的数值确定分卷顺序，即使同秒切卷或系统时间回拨，顺序也明确。
 
 ```text
-local_000001_20261219_103015.msgpack
+local_000001_20261219_103015.msgpack.lz4
 local_000002_20261219_103015.msgpack
 debug_000001_20261219_102958.msgpack
 ```
@@ -758,7 +768,7 @@ FileSink 名称直接用作文件名前缀，不能为空或含有 `/`、NUL。�
 
 1. 构造时校验容量非零，将目录解析为绝对路径并创建缺失的目录。相对路径以进程工作目录为基准。仅扫描目录中名称与当前 Sink 完全一致且符合分卷格式的普通文件，将 `next_sequence_` 设为最大序号加一，无匹配时从 1 开始，然后创建首卷。重新添加 Sink 时同样扫描。构造失败抛出异常，由调用方处理。
 2. 首卷、切卷和故障恢复均使用 `next_sequence_` 生成文件名，通过 `std::fopen(path, "wbx")` 独占创建。创建成功后序号加一。遇到 `EEXIST` 时序号加一并重试，其他错误按打开失败处理。已有文件不覆盖、不续写。
-3. 每次 `write` 接收一个完整批次。若当前卷非空，且 `current_size_ >= max_file_size_` 或 `len > max_file_size_ - current_size_`，先关闭当前卷并创建新卷。恰好能放下的批次留在当前卷。空卷直接接收超大批次，下一批再切卷。
+3. 每次 `write` 接收一个完整批次。`len` 为实际写入长度，开启压缩时包含完整帧的开销。若当前卷非空，且 `current_size_ >= max_file_size_` 或 `len > max_file_size_ - current_size_`，先关闭当前卷并创建新卷。恰好能放下的批次留在当前卷。空卷直接接收超大批次，下一批再切卷。
 4. `std::fwrite(data, 1, len, file_)` 完整写入且流无错误时，累加 `current_size_` 并返回 `true`。每个新卷从零计数。分卷只创建新文件，历史卷随 Session 清理。
 
 #### 刷新与失败恢复
@@ -767,7 +777,7 @@ FileSink 名称直接用作文件名前缀，不能为空或含有 `/`、NUL。�
 
 | 场景 | 行为 |
 | --- | --- |
-| 写入不完整、流报错、切卷时关闭或创建失败 | 关闭仍打开的文件并置空句柄，记录错误，将 `retry_at_` 设为单调时钟当前时间加 5 秒。本批返回 `false`，不重试、不再追加到受损文件 |
+| 压缩失败、写入不完整、流报错、切卷时关闭或创建失败 | 关闭仍打开的文件并置空句柄，记录错误，将 `retry_at_` 设为单调时钟当前时间加 5 秒。本批返回 `false`，不重试、不再追加到受损文件 |
 | 恢复等待期间收到批次 | 直接返回 `false`，不休眠、不尝试打开文件、不重复打印同一故障 |
 | 到期后收到下一批 | 创建新卷并写入当前批次。若再次失败，从本次失败起重新等待 5 秒。无新数据时不触发重试 |
 | 析构时关闭失败 | 记录错误，不抛出异常，不再创建文件 |
@@ -821,7 +831,7 @@ example/
 test/
 ```
 
-根目录 `CMakeLists.txt` 将核心和 FileSink 编译为同一个 C++17 共享库 `libtrace.so`，主程序和用户动态库链接同一份库。安装时保留 `trace/` 下的相对路径，提供 `trace.h`、`tracer.h`、`record.h`、`batch.h`、`sink.h`、`sinks/file_sink.h` 及 nlohmann/json 和 msgpack 头文件。`queue.h` 和 `sink_worker.h` 仅供库内部使用。
+根目录 `CMakeLists.txt` 将核心和 FileSink 编译为同一个 C++17 共享库 `libtrace.so`，私有链接系统 `liblz4`，主程序和用户动态库链接同一份 Trace 库。安装时保留 `trace/` 下的相对路径，提供 `trace.h`、`tracer.h`、`record.h`、`batch.h`、`sink.h`、`sinks/file_sink.h` 及 nlohmann/json 和 msgpack 头文件。`queue.h` 和 `sink_worker.h` 仅供库内部使用。
 
 ### 验收与性能评估
 
@@ -840,8 +850,9 @@ test/
 | 队列与批次 | 设置两级容量分别为 3 条和 1 批，验证两级分别溢出时的计数。批量为 2 时两条立即分发，单条到期分发，空批次不输出 |
 | 字符数组 | `"abc"` 保存 3 字节，`"a\0b"` 保存 3 字节，`""` 保存 0 字节。无终止符的 3 字节数组完整保存，不越界读取 |
 | 快照 | 暂停消费，提交位姿和物化后的 Eigen 数据，修改或销毁原对象后恢复消费。解码结果仍为原值，`serialize` 或 `save` 在消费线程执行 |
-| 编码兼容性 | 固定时间戳和输入，与原先整批 JSON 转 MessagePack 的字节逐一比较，覆盖 15/16、65535/65536 条边界、短尾批、长名称、嵌套结构及二进制值 |
-| 输出 | 同批交给两个输出，字节一致。连续写两批，流式解码得到两个数组。逐批验证 Autoware 对 `name`、`data`、`stamp` 的约束 |
+| 编码兼容性 | 固定时间戳和输入，验证三元素数组的字节和顺序，对照独立构造的参考批次，覆盖 15/16、65535/65536 条边界、短尾批、长名称、嵌套结构及二进制值 |
+| 输出 | 同批交给两个输出，字节一致。连续写两批，流式解码得到两个数组。逐条验证 `[name, stamp, data]` 的类型和值 |
+| 文件压缩 | 逐帧解压并对比原始批次，覆盖连续帧、跨块大批次、按压缩后大小切卷及两种后缀交替续号 |
 | 文件分卷 | 验证恰好达到上限、下一批切卷、超大批次独占一卷。同秒切卷、时间回拨及故障恢复后序号递增，同目录不同名称独立编号，重新添加 Sink 从该名称已有最大序号加一开始，同名冲突时跳过且不覆盖旧卷。逐卷解码，确认批次完整且无重复 |
 | 文件恢复 | 模拟短写、切卷失败和关闭错误，验证失败批次不重放，5 秒内不重新打开，到期后的首批写入新卷。旧卷尾部不完整不影响新卷读取 |
 | 慢输出隔离 | 阻塞 ROS 写入并填满其队列，文件输出继续，只有 ROS 的丢批计数增加。解除阻塞后按序处理已接收批次 |
@@ -857,4 +868,4 @@ test/
 | 关闭后接口 | 启用和禁用两种配置均验证关闭后初始化与增删返回 false，重复关闭安全，统计保留累计丢弃数，队列各项为零且无 Sink |
 | 失败与收尾 | 模拟第二个工作线程启动失败，确认第一个线程已回收。队列满时业务调用返回且丢弃计数增加。关闭时不足一批的数据只写一次。成功初始化后，关闭前后再次调用 `init()` 均返回 `false`，重复关闭安全 |
 
-分别测量禁用、标量和大对象采集的调用延迟、峰值内存、后台吞吐与丢弃率。记录数上限无法限制单个快照的大小。比较不同编码方案时固定生产者数量、限速方式、负载和队列配置，同时报告实际写出速率和两级丢弃情况。
+分别测量禁用、标量和大对象采集的调用延迟、峰值内存、后台吞吐与丢弃率。记录数上限无法限制单个快照的大小。压缩对照使用相同的生产者数量、休眠限速方式、随机种子和默认队列配置。FileSink 写入 `/dev/shm` 的 tmpfs，比较原始输出与 LZ4 的文件大小、后台 CPU、调用 P99 和两级丢弃情况。
