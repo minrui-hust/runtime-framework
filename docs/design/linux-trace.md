@@ -10,7 +10,7 @@
 | --- | --- |
 | 进程生命周期 | 每个进程只允许成功初始化一次。`init()` 成功后才能采集。调用 `fini()` 前停止新采集并等待在途调用返回，关闭后不能重新初始化。 |
 | 信号命名 | 同一调用点可传入不同实例的信号名。需要独立记录和限频的信号使用不同名称，例如 `front/imu` 和 `rear/imu`。 |
-| 名称生命周期 | 名称以 `std::string_view` 缓存。首次传入的字符存储须在线程退出前保持有效、地址稳定且内容不变。可使用字符串字面量，不能直接传入临时拼接的字符串。 |
+| 名称生命周期 | 线程缓存用 `std::string` 持有名称，支持临时拼接的字符串。名称只需在本次查找期间有效。 |
 | 线程归属 | 同一信号只由一个线程采集。不同信号可以在不同线程并发采集。 |
 | 数据所有权 | 传入的数据必须能生成独立快照。含引用或借用内存的对象须先转为自持有的值，见[数据快照与类型擦除](#34-数据快照与类型擦除)。 |
 | 重入 | 采集表达式不得重入 Tracer。序列化函数、Sink 方法及框架调用的用户析构函数不得调用 `init`、`fini`、`addSink`、`removeSink` 或 `Tracer::stat()`，避免与持锁等待的管理线程互相阻塞。 |
@@ -460,16 +460,18 @@ public:
     };
 
     bool enabled() const noexcept { return enabled_; }
+    TraceItem& getItem(const std::string& name);
     TraceItem& getItem(std::string_view name);
+    TraceItem& getItem(const char* name) { return getItem(std::string(name)); }
 
 private:
-    TraceItem createItem(std::string_view name);
+    TraceItem createItem(const std::string& name);
     nlohmann::json config_;
 ```
 
 #### 核心代码
 
-`init(cfg)` 保存校验后的配置，运行期间只读。`getItem()` 定义在 `trace/tracer.cpp`，让主程序与动态库通过同一入口访问线程局部表。哈希表的键和 `TraceItem::name` 引用同一段字符，不复制字符串。`createItem()` 首次解析 JSON 配置时才构造查询用的字符串，被过滤的信号也缓存。首次建表或插入时的内存分配异常不在采集框架内恢复。
+`init(cfg)` 保存校验后的配置，运行期间只读。`getItem()` 定义在 `trace/tracer.cpp`，让主程序与动态库通过同一入口访问线程局部表。哈希表持有名称，`TraceItem::name` 引用插入后的键，扩容不影响引用。被过滤的名称也缓存。复用 `std::string` 时命中无需构造临时字符串，字面量和 `std::string_view` 会先转换为 `std::string`，长名称可能产生堆分配。名称转换、建表或插入时的内存分配异常不在采集框架内恢复。
 
 `shouldTrace()` 读取一次系统时间。首次采集、达到间隔或当前时间早于 `last` 时放行，并用当前时间更新 `last`。不限频时每次都更新。`submit()` 直接将 `last` 复制到 `Record::stamp`，无需再次读时钟。组批超时仍使用单调时钟。
 
@@ -494,31 +496,35 @@ bool Tracer::TraceItem::shouldTrace() {
 }
 
 Tracer::TraceItem& Tracer::getItem(std::string_view name) {
-    static thread_local std::unordered_map<std::string_view, TraceItem> items;
+    return getItem(std::string(name));
+}
+
+Tracer::TraceItem& Tracer::getItem(const std::string& name) {
+    static thread_local std::unordered_map<std::string, TraceItem> items;
     auto it = items.find(name);
     if (it == items.end()) {
         it = items.emplace(name, createItem(name)).first;
+        it->second.name = it->first;
     }
     return it->second;
 }
 
-Tracer::TraceItem Tracer::createItem(std::string_view name) {
-    TraceItem item{*this, name, false, 0, std::nullopt};
+Tracer::TraceItem Tracer::createItem(const std::string& name) {
+    TraceItem item{*this, {}, false, 0, std::nullopt};
     if (name.empty()) return item;
-    const std::string key(name);
 
     const auto allow = config_.find("include");
     const auto deny = config_.find("exclude");
     if (allow != config_.end() && !allow->empty() &&
-        std::find(allow->begin(), allow->end(), key) == allow->end())
+        std::find(allow->begin(), allow->end(), name) == allow->end())
         return item;
     if (deny != config_.end() &&
-        std::find(deny->begin(), deny->end(), key) != deny->end())
+        std::find(deny->begin(), deny->end(), name) != deny->end())
         return item;
 
     item.enabled = true;
     if (auto items = config_.find("items"); items != config_.end()) {
-        if (auto it = items->find(key); it != items->end()) {
+        if (auto it = items->find(name); it != items->end()) {
             item.interval_ns = it->value("interval_ms", std::int64_t{0}) * 1'000'000;
         }
     }
@@ -840,7 +846,7 @@ test/
 | 采集语义 | 用带计数器的 `getPose()` 验证总开关关闭、信号被过滤或间隔未到时调用次数为零。放行时只调用一次，采集时间戳不晚于函数开始时间 |
 | 名单筛选 | 空名单允许全部。非空白名单以外的信号、同时命中两份名单的信号都不采集。仅设置 `items` 不会放行被排除的信号 |
 | 异常与计数 | `data` 抛出异常时调用方能捕获，记录不入队且 `dropped` 不变。快照构造抛异常、入队抛异常或队满时，调用方正常返回，`dropped` 各增加一次 |
-| 线程局部缓存 | 总开关关闭时不求值名称、不查表。启用后同一线程内每个名称只调用一次 `createItem()`，被过滤的长名称重复命中时不分配临时字符串。多个调用点使用同名信号时共享限频状态 |
+| 线程局部缓存 | 总开关关闭时不求值名称、不查表。启用后同一线程内每个名称只调用一次 `createItem()`，原名称修改或销毁、缓存扩容后，已缓存名称和限频状态仍有效。多个调用点使用同名信号时共享限频状态 |
 | 多实例 | 同一线程在同一调用点交替采集两个实例，分别配置不同间隔。验证记录名称、数据、放行次数互不影响。再禁用其中一路，确认仅该路停止求值 |
 | 按信号名限频 | 同一信号间隔为 100 ms 时，在 0 ms 和 100 ms 放行，50 ms 跳过。从 100 ms 回拨到 20 ms 时立即放行，下一次从 20 ms 起算。每条记录的时间戳等于放行时的 `last`，不限频时也逐条更新 |
 | 有界队列 | 容量为 1 时反复回绕，入队失败仍保留只移动对象的所有权。多生产者并发时已接收元素不重不漏，各生产者内部有序 |
