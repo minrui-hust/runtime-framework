@@ -377,7 +377,7 @@ dflow ad_core.json
 | A04 | `ctx.get<T>(key)`、`ctx.set(key, value)` | 读取及更新进程公共动态状态 |
 | A05 | `runtime.thread().createThread(...)` | 返回由 Node 持有并回收的 `std::thread`，失败抛异常 |
 | A06 | `ctx.getProcessInfo()` | 获取只读进程信息及 Session 路径 |
-| A07 | `ctx.getNodeInfo(name)`、`runtime.thread().getThreadInfo()` | 按实例名获取单个 Node 的静态信息只读引用，查询线程信息快照 |
+| A07 | `ctx.nodes()`、`runtime.thread().getThreadInfo()` | 遍历只读节点表并按实例名查询静态信息，查询线程信息快照 |
 
 ### 公开接口边界
 

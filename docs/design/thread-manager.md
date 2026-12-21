@@ -75,7 +75,7 @@ class ThreadManager {
 worker_ = runtime_->thread().createThread(name(), "worker", fn);
 ```
 
-1. 调用方传入自身实例名。通过 `ctx_.getNodeInfo(node_name)` 校验实例。线程逻辑名须匹配 `[a-z0-9_]{1,32}`，同一实例内唯一。将两个名称复制到线程记录，不保留参数引用。
+1. 调用方传入自身实例名。通过 `ctx_.nodes().count(node_name)` 校验实例。线程逻辑名须匹配 `[a-z0-9_]{1,32}`，同一实例内唯一。将两个名称复制到线程记录，不保留参数引用。
 2. 按 `thread.nodes[node_name][thread_name]` 查找配置。未匹配时，严格模式抛异常，开发模式按普通 `std::thread` 创建。仅应用显式配置的属性，未指定的调度策略、优先级、nice 和 CPU 亲和性沿用原生创建时的继承行为。
 3. 新线程取得 TID，设置 OS 名称（逻辑名截断至 15 字节），应用调度属性并登记到线程表。创建与扫描协调，避免扫描将新线程误判为外部线程。
 4. 创建方等待新线程通过 promise 回报初始化结果。初始化成功后新线程即可执行 `fn()`，不保证晚于 `createThread()` 返回。若初始化失败，新线程跳过 `fn()`，记录配置错误和退出时间，ThreadManager 在调用线程中先 `join()` 再抛出异常。

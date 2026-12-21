@@ -9,10 +9,10 @@ Runtime 持有 Context。按 Spec S04.1，Context 提供三类属性。
 | 属性类别 | 写入方 | 读取方式 |
 | --- | --- | --- |
 | 进程公共静态属性 | SessionManager 统一填写 ProcessInfo | `ctx.getProcessInfo()` 返回只读的 `ProcessInfo` |
-| Node 实例静态属性 | Runtime 在首个 Node 初始化前登记全部实例 | `ctx.getNodeInfo(name)` 返回实例名、类型和配置路径的只读引用 |
+| Node 实例静态属性 | Runtime 在首个 Node 初始化前登记全部实例 | `ctx.nodes()` 返回以实例名为键的只读节点表引用 |
 | 进程公共动态属性 | Node | 按 `key` 读取最新值，按需接收变化通知 |
 
-`getNodeInfo(name)` 按实例名查找，名称不存在时抛出 `std::out_of_range`。登记完成后，实例信息不再修改，引用在 Context 销毁前有效。
+`ctx.nodes()` 支持遍历全部实例、用 `count(name)` 判断实例是否存在、用 `at(name)` 查询单个实例。登记完成后，实例信息不再修改，引用在 Context 销毁前有效。
 
 Context 维护每个 `key` 的状态值、类型和监听器列表。Runtime 负责生命周期编排和状态更新，SessionManager 负责文件系统操作，ThreadManager 负责线程资源。
 
@@ -22,7 +22,7 @@ namespace dflow {
 class Context {
  public:
   const ProcessInfo& getProcessInfo() const;
-  const NodeInfo& getNodeInfo(const std::string& name) const;
+  const std::map<std::string, NodeInfo>& nodes() const;
   using ListenerId = std::uint64_t;
   template<class T> T get(std::string_view key) const;
   template<class T> bool set(std::string_view key, T value);

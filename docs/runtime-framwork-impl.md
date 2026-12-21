@@ -340,7 +340,7 @@ Runtime 内部按值保存 `detail::RuntimeConfig`。正常启动时 CLI 直接�
 | `dflow/runtime/context.h/.cpp` | `State`、`Listener` 和线程局部回调深度，值与监听器通过共享指针保留到回调结束 | 同步回调在锁外执行。外部注销等待在途回调，回调内注销避免等待自己。没有增加通知线程 |
 | `dflow/runtime/thread_manager.h/.cpp` | `Record` 保存线程快照和启动时钟滴答。两把锁分别协调创建、扫描与关闭，以及登记、查询与退出更新 | 创建方等待子线程回报时不能占用子线程登记所需的锁。按 TID 和启动时间识别退出中的线程，避免误用外部规则 |
 | `dflow/runtime/parameter_manager.cpp` | 同目录写临时文件。首次发布优先用 `renameat2(RENAME_NOREPLACE)`，不可用时尝试硬链接。显式保存用 `rename` | 首次发布兼容不支持硬链接但支持无覆盖重命名的分区。两种操作都不可用时返回加载失败，避免覆盖已有文件或暴露半写入内容 |
-| `dflow/runtime/runtime.cpp`、`dflow/runtime/thread_manager.cpp` | 线程管理器通过 `getNodeInfo()` 校验归属，通过 Runtime 注入的回调报告错误。外部线程正则只在初始化时编译 | 不依赖 Context 私有节点表，避免每轮扫描重复编译正则 |
+| `dflow/runtime/runtime.cpp`、`dflow/runtime/thread_manager.cpp` | 线程管理器通过 `ctx_.nodes().count(node_name)` 校验归属，通过 Runtime 注入的回调报告错误。外部线程正则只在初始化时编译 | 不依赖 Context 私有节点表，避免每轮扫描重复编译正则 |
 | `dflow/runtime/session_manager.cpp` | 快照写完后原子更新 `current`。更新前失败只回收本次未完成的目录 | 避免残留目录参与下次轮转，同时保留已发布的失败现场 |
 | `dflow/utils.h` | `EnableFactory` 补齐 `TryRegister`、`HasCreator` 和 `RegisteredTypes`，供双参数创建函数使用 | 注册宏保留首次注册并报告冲突。原有通用 `Register` 仍允许覆盖，无参工厂保持独立 |
 

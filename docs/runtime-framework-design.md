@@ -351,7 +351,7 @@ flowchart TD
 | D34 | 组件、模块、节点分别继承对应的 `EnableFactory` 模板实例 | 兼容已有创建调用，隔离部署类型 | 共用注册表或另建专用工厂 | [调整注册与创建逻辑](#42-调整注册与创建逻辑) | 已确认 |
 | D35 | Context 集中保存进程和会话信息，基础库组件通过 `ctx.getProcessInfo()` 读取路径 | SessionManager 统一负责目录操作，使用方只读路径 | 各组件直接查询 SessionManager | [类关系图](#22-类关系图)、[SessionManager · 创建流程](design/session-manager.md#2-创建流程)、[Context · 静态信息与状态归属](design/context.md#2-静态信息与状态归属)、[ParameterManager](design/parameter-manager.md)、[LogManager](design/log-manager.md)、[TraceManager](design/trace-manager.md)、[Monitor](design/monitor.md) | 已确认 |
 | D36 | 构造时保存配置、建立依赖并创建 `eventfd`，`run(std::unique_ptr<NodeBase> node = nullptr)` 统一管理组件及 Node 生命周期，析构兜底 | 统一运行流程，Runtime 统一持有所有节点 | 公开多阶段接口或构造时启动服务 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Runtime · 启动与运行流程](design/runtime.md#2-启动与运行流程)、[独立运行](#112-独立运行) | 已确认 |
-| D37 | Runtime 通过 `context()`、`thread()` 和 `param()` 暴露组件，Context 按实例名提供只读 Node 信息，通过 `Runtime::stop()` 请求退出 | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
+| D37 | Runtime 通过 `context()`、`thread()` 和 `param()` 暴露组件，Context 通过 `nodes()` 提供以实例名为键的只读节点表，通过 `Runtime::stop()` 请求退出 | 统一状态查询入口和有序退出流程 | 公开所有内部组件及退出轮询接口 | [Runtime · 职责、接口与关键成员](design/runtime.md#1-职责接口与关键成员)、[Context · 职责、接口与关键成员](design/context.md#1-职责接口与关键成员) | 已确认 |
 | D38 | 一份部署文件对应一个进程，部署字段直接放在顶层，省略 name 时使用文件名去掉扩展名 | 简化常用配置 | 嵌套进程对象并强制填写进程名 | [组合部署](#111-组合部署)、[CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 | D39 | 部署 JSON 以 dflow.schema.json 定义结构与字段说明，运行时补充环境校验 | 编辑器、启动入口和 --check 共用配置约束 | 在文档和代码中重复维护字段表 | [CFG（JSON 配置）](#13-cfgjson-配置) | 已确认 |
 
